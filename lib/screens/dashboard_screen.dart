@@ -1,10 +1,14 @@
 import 'package:flutter/material.dart';
 import '../models/sensor_reading.dart';
+import '../services/bluetooth_service.dart';
 import '../services/firestore_service.dart';
 import '../theme/app_theme.dart';
+import 'bluetooth_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  const DashboardScreen({super.key, this.onOpenHardware});
+
+  final VoidCallback? onOpenHardware;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -12,44 +16,58 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   final FirestoreService _firestoreService = FirestoreService();
+  final AquaBluetoothService _bt = AquaBluetoothService.instance;
   bool _isSendingCommand = false;
   bool _isProcessingData = false;
-  bool _isFeederRunning = false;
   int _selectedManualDuration = 0; // 0 = continuous until stopped
+
+  void _openHardwareScreen() {
+    if (widget.onOpenHardware != null) {
+      widget.onOpenHardware!();
+    } else {
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const BluetoothScreen()),
+      );
+    }
+  }
 
   Future<void> _sendCommand(String type, {int? durationSeconds}) async {
     setState(() => _isSendingCommand = true);
     try {
-      await _firestoreService.sendCommand(type, durationSeconds: durationSeconds);
+      final isStart = type == 'start_feeding';
+      final bool sentDirect = isStart
+          ? await _bt.startFeeding(durationSeconds: durationSeconds)
+          : await _bt.stopFeeding();
+
       if (mounted) {
-        final isStart = type == 'start_feeding';
-        setState(() {
-          _isFeederRunning = isStart;
-        });
         final durationLabel = (durationSeconds != null && durationSeconds > 0)
             ? ' for ${durationSeconds}s'
             : '';
-        final label = isStart ? 'Start Feeding$durationLabel' : 'Stop Feeding';
+        final actionLabel = isStart ? 'Start Feeding$durationLabel' : 'Stop Feeding';
+        final message = sentDirect
+            ? '$actionLabel sent directly to HC-05!'
+            : 'HC-05 not connected — command queued in Firestore.';
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Row(
               children: [
                 Icon(
-                  isStart
-                      ? Icons.check_circle_outline
-                      : Icons.pause_circle_outline,
+                  sentDirect
+                      ? (isStart
+                          ? Icons.check_circle_outline
+                          : Icons.pause_circle_outline)
+                      : Icons.bluetooth_disabled_rounded,
                   color: Colors.white,
                   size: 20,
                 ),
                 const SizedBox(width: 10),
-                Expanded(
-                  child: Text('$label command sent to Arduino!'),
-                ),
+                Expanded(child: Text(message)),
               ],
             ),
-            backgroundColor: isStart
-                ? AppTheme.successGreen
-                : AppTheme.warningAmber,
+            backgroundColor: sentDirect
+                ? (isStart ? AppTheme.successGreen : AppTheme.warningAmber)
+                : Colors.blueGrey.shade700,
             behavior: SnackBarBehavior.floating,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(12),
@@ -324,6 +342,51 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ],
         ),
         actions: [
+          ListenableBuilder(
+            listenable: _bt,
+            builder: (context, _) {
+              final connected = _bt.isConnected;
+              final connecting = _bt.isConnecting;
+              final color = connected
+                  ? AppTheme.successGreen
+                  : (connecting ? AppTheme.warningAmber : Colors.white54);
+              return GestureDetector(
+                onTap: _openHardwareScreen,
+                child: Container(
+                  margin: const EdgeInsets.symmetric(vertical: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: color.withValues(alpha: 0.4)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        connected
+                            ? Icons.bluetooth_connected_rounded
+                            : Icons.bluetooth_rounded,
+                        size: 14,
+                        color: color,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        connected
+                            ? 'HC-05'
+                            : (connecting ? 'LINK...' : 'CONNECT'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: color,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
           IconButton(
             icon: _isProcessingData
                 ? const SizedBox(
@@ -389,15 +452,27 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 _buildStatusBadges(reading),
                 const SizedBox(height: 16),
 
-                // If no reading in database, show a prominent dummy data callout
+                // Primary Dispenser & Conveyor Throwing Control
+                _buildFeedingControls(),
+                const SizedBox(height: 24),
+
+                // Water Quality & Power Telemetry (Phase 2 sensors)
+                const Text(
+                  'Pond Telemetry (Sensors)',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+                const SizedBox(height: 10),
+
+                // If no reading in database, show demo callout
                 if (reading == null) _buildEmptyStateBanner(),
 
                 // Sensor reading cards grid
                 _buildSensorGrid(reading),
-                const SizedBox(height: 24),
-
-                // Feeding control section
-                _buildFeedingControls(),
               ],
             ),
           );
@@ -801,138 +876,216 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildFeedingControls() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Row(
-              children: [
-                const Text(
-                  'Dispenser Control',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                    letterSpacing: 0.3,
-                  ),
-                ),
-                if (_isFeederRunning) ...[
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: AppTheme.successGreen.withValues(alpha: 0.2),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: AppTheme.successGreen.withValues(alpha: 0.5),
+    return ListenableBuilder(
+      listenable: _bt,
+      builder: (context, _) {
+        final btConnected = _bt.isConnected;
+        final hwState = _bt.hardwareState;
+        final isActiveFeeding = hwState.isActiveFeeding;
+        final beltPowerPercent = ((_bt.beltSpeed / 255.0) * 100).round();
+
+        return Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: AppTheme.cardDark,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: isActiveFeeding
+                  ? AppTheme.successGreen.withValues(alpha: 0.5)
+                  : AppTheme.primaryTeal.withValues(alpha: 0.25),
+              width: 1.3,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    children: [
+                      const Text(
+                        'Dispenser & Thrower',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                          letterSpacing: 0.3,
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: const BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: AppTheme.successGreen,
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: (btConnected
+                                  ? (isActiveFeeding
+                                      ? AppTheme.successGreen
+                                      : AppTheme.accentCyan)
+                                  : AppTheme.warningAmber)
+                              .withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: (btConnected
+                                    ? (isActiveFeeding
+                                        ? AppTheme.successGreen
+                                        : AppTheme.accentCyan)
+                                    : AppTheme.warningAmber)
+                                .withValues(alpha: 0.45),
                           ),
                         ),
-                        const SizedBox(width: 5),
-                        const Text(
-                          'DISPENSING',
+                        child: Text(
+                          btConnected ? hwState.displayLabel : 'BT OFFLINE',
                           style: TextStyle(
                             fontSize: 10,
                             fontWeight: FontWeight.w800,
-                            color: AppTheme.successGreen,
+                            color: btConnected
+                                ? (isActiveFeeding
+                                    ? AppTheme.successGreen
+                                    : AppTheme.accentCyan)
+                                : AppTheme.warningAmber,
                             letterSpacing: 0.5,
                           ),
                         ),
+                      ),
+                    ],
+                  ),
+                  if (_isSendingCommand)
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: AppTheme.accentCyan,
+                      ),
+                    ),
+                ],
+              ),
+              if (!btConnected) ...[
+                const SizedBox(height: 10),
+                InkWell(
+                  onTap: _openHardwareScreen,
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: AppTheme.warningAmber.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: AppTheme.warningAmber.withValues(alpha: 0.3),
+                      ),
+                    ),
+                    child: const Row(
+                      children: [
+                        Icon(Icons.bluetooth_searching_rounded,
+                            size: 16, color: AppTheme.warningAmber),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Tap to connect HC-05 for direct gate & conveyor control',
+                            style: TextStyle(
+                                color: Colors.white70, fontSize: 12),
+                          ),
+                        ),
+                        Icon(Icons.chevron_right_rounded,
+                            size: 18, color: AppTheme.warningAmber),
                       ],
                     ),
                   ),
-                ],
+                ),
+              ] else ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Text(
+                      'Conveyor Power: $beltPowerPercent%',
+                      style: const TextStyle(
+                          color: Colors.white54, fontSize: 12),
+                    ),
+                    const SizedBox(width: 12),
+                    Text(
+                      'Gate: ${_bt.gateOpen ? "OPEN" : "CLOSED"}',
+                      style: TextStyle(
+                        color: _bt.gateOpen
+                            ? AppTheme.successGreen
+                            : Colors.white54,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
               ],
-            ),
-            if (_isSendingCommand)
-              const SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: AppTheme.accentCyan,
+              const SizedBox(height: 12),
+
+              // Duration selector row
+              const Text(
+                'Dispense Duration Mode',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: Colors.white54,
                 ),
               ),
-          ],
-        ),
-        const SizedBox(height: 8),
+              const SizedBox(height: 6),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    _buildDurationChip(0, 'Continuous'),
+                    const SizedBox(width: 6),
+                    _buildDurationChip(5, '5 sec'),
+                    const SizedBox(width: 6),
+                    _buildDurationChip(10, '10 sec'),
+                    const SizedBox(width: 6),
+                    _buildDurationChip(15, '15 sec'),
+                    const SizedBox(width: 6),
+                    _buildDurationChip(30, '30 sec'),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
 
-        // Duration selector row
-        const Text(
-          'Dispense Duration Mode',
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w500,
-            color: Colors.white54,
-          ),
-        ),
-        const SizedBox(height: 6),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              _buildDurationChip(0, 'Continuous'),
-              const SizedBox(width: 6),
-              _buildDurationChip(5, '5 sec'),
-              const SizedBox(width: 6),
-              _buildDurationChip(10, '10 sec'),
-              const SizedBox(width: 6),
-              _buildDurationChip(15, '15 sec'),
-              const SizedBox(width: 6),
-              _buildDurationChip(30, '30 sec'),
+              // Start / Stop Buttons
+              Row(
+                children: [
+                  Expanded(
+                    child: _buildCommandButton(
+                      icon: Icons.play_arrow_rounded,
+                      label: _selectedManualDuration > 0
+                          ? 'Start (${_selectedManualDuration}s)'
+                          : 'Start Feeding',
+                      color: AppTheme.successGreen,
+                      isActive: isActiveFeeding,
+                      onPressed: _isSendingCommand
+                          ? null
+                          : () => _sendCommand(
+                                'start_feeding',
+                                durationSeconds: _selectedManualDuration > 0
+                                    ? _selectedManualDuration
+                                    : null,
+                              ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _buildCommandButton(
+                      icon: Icons.stop_rounded,
+                      label: 'Stop Feeding',
+                      color: AppTheme.errorRed,
+                      isActive: !isActiveFeeding,
+                      onPressed: _isSendingCommand
+                          ? null
+                          : () => _sendCommand('stop_feeding'),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
-        ),
-        const SizedBox(height: 14),
-
-        // Start / Stop Buttons
-        Row(
-          children: [
-            Expanded(
-              child: _buildCommandButton(
-                icon: Icons.play_arrow_rounded,
-                label: _selectedManualDuration > 0
-                    ? 'Start (${_selectedManualDuration}s)'
-                    : 'Start Feeding',
-                color: AppTheme.successGreen,
-                isActive: _isFeederRunning,
-                onPressed: _isSendingCommand
-                    ? null
-                    : () => _sendCommand(
-                          'start_feeding',
-                          durationSeconds: _selectedManualDuration > 0
-                              ? _selectedManualDuration
-                              : null,
-                        ),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildCommandButton(
-                icon: Icons.stop_rounded,
-                label: 'Stop Feeding',
-                color: AppTheme.errorRed,
-                isActive: !_isFeederRunning,
-                onPressed: _isSendingCommand
-                    ? null
-                    : () => _sendCommand('stop_feeding'),
-              ),
-            ),
-          ],
-        ),
-      ],
+        );
+      },
     );
   }
 
@@ -975,16 +1128,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: 16),
           decoration: BoxDecoration(
-            color: color.withValues(alpha: 0.14),
+            color: color.withValues(alpha: isActive ? 0.24 : 0.14),
             borderRadius: BorderRadius.circular(16),
             border: Border.all(
-              color: color.withValues(alpha: 0.35),
-              width: 1.5,
+              color: color.withValues(alpha: isActive ? 0.8 : 0.35),
+              width: isActive ? 2.0 : 1.5,
             ),
             boxShadow: [
               BoxShadow(
-                color: color.withValues(alpha: 0.1),
-                blurRadius: 8,
+                color: color.withValues(alpha: isActive ? 0.22 : 0.1),
+                blurRadius: isActive ? 12 : 8,
                 offset: const Offset(0, 3),
               ),
             ],

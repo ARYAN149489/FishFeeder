@@ -1,413 +1,706 @@
 /*
- * AquaFeed — Arduino Uno R4 Minima Main Sketch
- * ==============================================
- * This sketch runs on the Arduino Uno R4 Minima.
- * It reads all water quality sensors, controls the servo feeder,
- * and communicates with the ESP8266 WiFi module via Software Serial.
+ * AquaFeed — Arduino Uno R4 Minima Firmware (HC-05 Bluetooth + Dual Conveyor Thrower)
+ * ====================================================================================
+ * Designed specifically for Arduino Uno R4 Minima using ONLY built-in Uno R4 libraries
+ * (Servo.h, RTC.h, EEPROM.h) — no external library downloads required!
  *
  * Pin Assignments:
- *   Pin 2  - HX711 DOUT (load cell data)
- *   Pin 3  - HX711 SCK  (load cell clock)
- *   Pin 5  - SG90 Servo  (feed dispenser)
- *   Pin 7  - ESP8266 TX -> Arduino RX (SoftwareSerial)
- *   Pin 8  - Arduino TX -> ESP8266 RX (SoftwareSerial)
- *   Pin 9  - DS18B20 Temperature (OneWire)
- *   A0     - Battery Voltage (via voltage divider)
- *   A1     - pH Sensor Module
- *   A2     - TDS Sensor Module
- *   A3     - Turbidity Sensor Module
- *   A4     - Solar Panel Voltage (via voltage divider)
+ *   HC-05 Bluetooth Module (Hardware Serial1 @ 9600 baud):
+ *     Pin 0 (RX1) <- HC-05 TX
+ *     Pin 1 (TX1) -> HC-05 RX (use 1k + 2k voltage divider for 3.3V RX safety)
+ *     Pin 7       <- HC-05 STATE (HIGH = phone connected, LOW = disconnected)
+ *     Pin 12      -> HC-05 EN/KEY (kept LOW for normal data mode)
  *
- * Required Libraries (install via Arduino IDE Library Manager):
- *   - OneWire
- *   - DallasTemperature
- *   - HX711
- *   - Servo (built-in)
- *   - SoftwareSerial (built-in)
- *   - ArduinoJson
+ *   Hopper Gate Servo:
+ *     Pin 8       -> Servo Signal (Orange/Yellow wire)
+ *
+ *   L298N Motor Driver (4 BO Motors driving 2 Conveyor Belts):
+ *     Pin 2       -> IN1 (Motor A / Conveyor 1 direction)
+ *     Pin 3       -> IN2 (Motor A / Conveyor 1 direction)
+ *     Pin 4       -> IN3 (Motor B / Conveyor 2 direction)
+ *     Pin 5       -> IN4 (Motor B / Conveyor 2 direction)
+ *     Pin 9 (PWM) -> ENA (Motor A speed)
+ *     Pin 10 (PWM)-> ENB (Motor B speed)
+ *
+ *   Free Pins Reserved for Phase 2 Water Sensors:
+ *     A1 (pH), A2 (TDS), A3 (Turbidity), Pin 6 / 11 / 13 / A0 / A4 / A5
+ *     (Note: Temp & HX711 pins were reassigned to motor driver; re-wire to free pins in Phase 2)
  */
 
-#include <SoftwareSerial.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
-#include <HX711.h>
 #include <Servo.h>
-#include <ArduinoJson.h>
+#include <RTC.h>
+#include <EEPROM.h>
 
-// ─── PIN DEFINITIONS ─────────────────────────────────────────
-#define ESP_RX_PIN       7    // Arduino receives FROM ESP8266
-#define ESP_TX_PIN       8    // Arduino sends TO ESP8266
-#define TEMP_PIN         9    // DS18B20 OneWire data
-#define SERVO_PIN        5    // SG90 servo signal
-#define HX711_DOUT_PIN   2    // HX711 data
-#define HX711_SCK_PIN    3    // HX711 clock
-#define PH_PIN           A1   // pH sensor analog
-#define TDS_PIN          A2   // TDS sensor analog
-#define TURBIDITY_PIN    A3   // Turbidity sensor analog
-#define BATTERY_PIN      A0   // Battery voltage divider
-#define SOLAR_PIN        A4   // Solar panel voltage divider
+// ─── PIN DEFINITIONS ──────────────────────────────────────────
+#define HC05_STATE_PIN    7
+#define HC05_EN_PIN       12
+#define SERVO_PIN         8
 
-// ─── CALIBRATION CONSTANTS ───────────────────────────────────
-// pH Sensor: Adjust these after calibrating with pH 4.0 and pH 7.0 buffers
-#define PH_OFFSET        0.0  // Offset adjustment
-#define PH_SLOPE         1.0  // Slope adjustment (default 1.0)
+#define MOTOR_IN1_PIN     2
+#define MOTOR_IN2_PIN     3
+#define MOTOR_IN3_PIN     4
+#define MOTOR_IN4_PIN     5
+#define MOTOR_ENA_PIN     9
+#define MOTOR_ENB_PIN     10
 
-// TDS Sensor: Reference voltage
-#define TDS_VREF         5.0  // Arduino reference voltage
-#define TDS_TEMP_COEFF   0.02 // Temperature compensation coefficient
+// ─── MECHANISM TUNING CONSTANTS ───────────────────────────────
+#define SERVO_CLOSED_ANGLE     0      // Gate closed position (degrees)
+#define SERVO_OPEN_ANGLE       90     // Gate open position (degrees)
 
-// Turbidity: Voltage to NTU mapping (approximate)
-#define TURB_CLEAN_V     4.2  // Voltage in clean water
-#define TURB_MAX_NTU     3000 // Max NTU reading
+// Flip to true if a conveyor belt spins backward!
+#define BELT_A_INVERT          false
+#define BELT_B_INVERT          false
 
-// HX711: Calibration factor (find this by calibrating with a known weight)
-#define HX711_CALIBRATION_FACTOR  -7050.0  // Adjust after calibration!
+#define DEFAULT_BELT_SPEED     220    // PWM 0..255 (default ~86% power)
+#define MIN_BELT_SPEED         80     // Below ~80 BO motors usually stall
+#define BELT_SPINUP_MS         500    // Spin belts 0.5s BEFORE gate opens
+#define BELT_CLEAR_MS          1500   // Keep belts spinning 1.5s AFTER gate closes
+#define MAX_SAFETY_FEED_MS     300000 // 5-minute continuous feed failsafe (ms)
 
-// Battery: Voltage divider ratio (10k/10k = 2:1)
-#define BATTERY_DIVIDER_RATIO  2.0
-#define BATTERY_MAX_V    8.4   // Fully charged 2S LiPo
-#define BATTERY_MIN_V    6.0   // Empty 2S LiPo
+// Set to 1 in Phase 2 when water sensors are wired to free pins
+#define ENABLE_WATER_SENSORS   0
 
-// Solar: Threshold voltage to detect charging
-#define SOLAR_THRESHOLD_V  1.0
+// ─── SCHEDULE & EEPROM STORAGE ────────────────────────────────
+#define MAX_SCHEDULES          10
+#define EEPROM_MAGIC           0xAF42
+#define EEPROM_ADDR            0
 
-// Servo: Positions for feeding & duration safety
-#define SERVO_CLOSED             0       // Closed position (degrees)
-#define SERVO_OPEN               90      // Open position (degrees)
-#define DEFAULT_FEED_DURATION_MS 5000    // Default timed feed duration (5s)
-#define MAX_SAFETY_FEED_MS       300000  // 5-minute max continuous feed safety shutoff
+struct FeedSchedule {
+  uint8_t hour;
+  uint8_t minute;
+  uint8_t dayMask;     // Bit 0=Sun .. Bit 6=Sat
+  uint16_t durationSec;
+  uint8_t active;
+};
 
-// ─── TIMING ──────────────────────────────────────────────────
-#define SENSOR_INTERVAL_MS    30000  // Read sensors every 30 seconds
-#define COMMAND_POLL_MS       5000   // Check for commands every 5 seconds
+struct PersistentConfig {
+  uint16_t magic;
+  uint8_t beltSpeed;
+  uint8_t scheduleCount;
+  FeedSchedule schedules[MAX_SCHEDULES];
+};
 
-// ─── OBJECTS ─────────────────────────────────────────────────
-SoftwareSerial espSerial(ESP_RX_PIN, ESP_TX_PIN);
+// ─── STATE MACHINE ────────────────────────────────────────────
+enum FeederState {
+  STATE_IDLE,
+  STATE_SPINUP,
+  STATE_DISPENSING,
+  STATE_CLEARING,
+  STATE_BELT_TEST
+};
 
-OneWire oneWire(TEMP_PIN);
-DallasTemperature tempSensor(&oneWire);
+FeederState currentState = STATE_IDLE;
+Servo gateServo;
 
-HX711 scale;
-Servo feedServo;
+bool gateIsOpen = false;
+bool beltsAreRunning = false;
+uint8_t beltSpeed = DEFAULT_BELT_SPEED;
 
-// ─── STATE VARIABLES ─────────────────────────────────────────
-unsigned long lastSensorRead = 0;
-unsigned long lastCommandPoll = 0;
-bool isFeeding = false;
-unsigned long feedStartTime = 0;
-unsigned long feedDurationLimitMs = 0; // 0 = continuous until STOP_FEED command
+unsigned long stateStartMs = 0;
+unsigned long feedBeginMs = 0;
+unsigned long feedDurationLimitMs = 0; // 0 = continuous
+unsigned long beltTestLimitMs = 0;
+String activeTrigger = "manual";
 
-// Latest sensor values
-float temperature = 0.0;
-float phValue = 0.0;
-float tdsValue = 0.0;
-float turbidityNTU = 0.0;
-float feedWeight = 0.0;
-int   batteryPercent = 0;
-bool  solarCharging = false;
+// RTC & Schedule tracking
+bool rtcSynced = false;
+FeedSchedule schedules[MAX_SCHEDULES];
+uint8_t scheduleCount = 0;
+int lastScheduleTriggerMinute = -1; // (day * 1440 + hour * 60 + min)
 
-// ─── SETUP ───────────────────────────────────────────────────
+// Bluetooth connection & serial buffers
+bool lastBtState = false;
+unsigned long lastStatusHeartbeatMs = 0;
+String btRxBuffer = "";
+String usbRxBuffer = "";
+
+// Renesas RTC lookup tables
+const Month RTC_MONTHS[12] = {
+  Month::JANUARY, Month::FEBRUARY, Month::MARCH, Month::APRIL,
+  Month::MAY, Month::JUNE, Month::JULY, Month::AUGUST,
+  Month::SEPTEMBER, Month::OCTOBER, Month::NOVEMBER, Month::DECEMBER
+};
+
+const DayOfWeek RTC_DAYS[7] = {
+  DayOfWeek::SUNDAY, DayOfWeek::MONDAY, DayOfWeek::TUESDAY,
+  DayOfWeek::WEDNESDAY, DayOfWeek::THURSDAY, DayOfWeek::FRIDAY,
+  DayOfWeek::SATURDAY
+};
+
+// ─── SETUP ────────────────────────────────────────────────────
 void setup() {
-  // Debug serial (USB)
+  // USB Serial for PC debugging (never block with while(!Serial))
   Serial.begin(115200);
-  Serial.println(F("AquaFeed Arduino Starting..."));
 
-  // ESP8266 serial
-  espSerial.begin(9600);
+  // HC-05 Hardware UART on Pins 0 (RX) & 1 (TX)
+  Serial1.begin(9600);
 
-  // Temperature sensor
-  tempSensor.begin();
-  Serial.println(F("DS18B20 initialized"));
+  // HC-05 Control Pins
+  pinMode(HC05_EN_PIN, OUTPUT);
+  digitalWrite(HC05_EN_PIN, LOW); // LOW = normal transparent UART mode
+  pinMode(HC05_STATE_PIN, INPUT);
 
-  // HX711 Load Cell
-  scale.begin(HX711_DOUT_PIN, HX711_SCK_PIN);
-  scale.set_scale(HX711_CALIBRATION_FACTOR);
-  scale.tare(); // Reset to zero on startup
-  Serial.println(F("HX711 initialized and tared"));
+  // Motor Driver Pins
+  pinMode(MOTOR_IN1_PIN, OUTPUT);
+  pinMode(MOTOR_IN2_PIN, OUTPUT);
+  pinMode(MOTOR_IN3_PIN, OUTPUT);
+  pinMode(MOTOR_IN4_PIN, OUTPUT);
+  pinMode(MOTOR_ENA_PIN, OUTPUT);
+  pinMode(MOTOR_ENB_PIN, OUTPUT);
+  stopConveyorBelts();
 
-  // Servo
-  feedServo.attach(SERVO_PIN);
-  feedServo.write(SERVO_CLOSED);
-  Serial.println(F("Servo initialized (closed)"));
+  // Gate Servo
+  gateServo.attach(SERVO_PIN);
+  closeGate();
 
-  // Analog pins (input by default, but be explicit)
-  pinMode(PH_PIN, INPUT);
-  pinMode(TDS_PIN, INPUT);
-  pinMode(TURBIDITY_PIN, INPUT);
-  pinMode(BATTERY_PIN, INPUT);
-  pinMode(SOLAR_PIN, INPUT);
+  // Internal RTC
+  RTC.begin();
 
-  Serial.println(F("All sensors initialized. Waiting for ESP8266..."));
+  // Restore saved belt speed and schedules from EEPROM
+  loadConfigFromEEPROM();
 
-  // Give ESP8266 time to boot
-  delay(3000);
+  lastBtState = (digitalRead(HC05_STATE_PIN) == HIGH);
 
-  // Send a ready signal to ESP8266
-  sendToESP("READY");
-
-  Serial.println(F("AquaFeed Arduino Ready!"));
+  Serial.println(F("AquaFeed Uno R4 Minima Ready (HC-05 Serial1)."));
+  sendReadyPacket();
 }
 
-// ─── MAIN LOOP ───────────────────────────────────────────────
+// ─── MAIN LOOP ────────────────────────────────────────────────
 void loop() {
   unsigned long now = millis();
 
-  // 1. Read sensors periodically
-  if (now - lastSensorRead >= SENSOR_INTERVAL_MS) {
-    lastSensorRead = now;
-    readAllSensors();
-    sendSensorData();
-  }
+  // 1. Non-blocking serial read from HC-05 (Serial1) and USB Debug (Serial)
+  pollSerialStream(Serial1, btRxBuffer);
+  pollSerialStream(Serial, usbRxBuffer);
 
-  // 2. Check for commands from ESP8266
-  if (espSerial.available()) {
-    String cmd = espSerial.readStringUntil('\n');
-    cmd.trim();
-    handleCommand(cmd);
-  }
-
-  // 3. Handle ongoing feeding
-  if (isFeeding) {
-    // If a timed duration was set, auto-close when timer elapses
-    if (feedDurationLimitMs > 0 && (now - feedStartTime >= feedDurationLimitMs)) {
-      Serial.println(F("Timed feeding duration reached."));
-      stopFeeding();
-    }
-    // Safety cut-off for continuous feeding mode
-    else if (now - feedStartTime >= MAX_SAFETY_FEED_MS) {
-      Serial.println(F("Max continuous safety limit reached. Stopping feeding."));
-      stopFeeding();
-    }
-  }
-}
-
-// ─── SENSOR READING FUNCTIONS ────────────────────────────────
-
-void readAllSensors() {
-  Serial.println(F("--- Reading All Sensors ---"));
-
-  readTemperature();
-  readPH();
-  readTDS();
-  readTurbidity();
-  readFeedWeight();
-  readBattery();
-  readSolar();
-
-  // Print to debug serial
-  Serial.print(F("Temp: ")); Serial.print(temperature); Serial.println(F(" C"));
-  Serial.print(F("pH: ")); Serial.println(phValue);
-  Serial.print(F("TDS: ")); Serial.print(tdsValue); Serial.println(F(" ppm"));
-  Serial.print(F("Turbidity: ")); Serial.print(turbidityNTU); Serial.println(F(" NTU"));
-  Serial.print(F("Feed Weight: ")); Serial.print(feedWeight); Serial.println(F(" g"));
-  Serial.print(F("Battery: ")); Serial.print(batteryPercent); Serial.println(F("%"));
-  Serial.print(F("Solar: ")); Serial.println(solarCharging ? "Charging" : "Not Charging");
-}
-
-void readTemperature() {
-  tempSensor.requestTemperatures();
-  float t = tempSensor.getTempCByIndex(0);
-
-  // DS18B20 returns -127.0 on error
-  if (t != -127.0 && t != 85.0) {
-    temperature = t;
-  }
-}
-
-void readPH() {
-  // Take multiple samples and average for stability
-  long total = 0;
-  for (int i = 0; i < 10; i++) {
-    total += analogRead(PH_PIN);
-    delay(10);
-  }
-  float avgAnalog = total / 10.0;
-
-  // Convert analog reading to voltage (0-1023 -> 0-5V)
-  float voltage = avgAnalog * (5.0 / 1023.0);
-
-  // Convert voltage to pH
-  // Most pH modules output: pH 7 = 2.5V, with ~0.18V per pH unit
-  // Adjust PH_OFFSET and PH_SLOPE after calibration
-  phValue = (PH_SLOPE * (3.5 * voltage)) + PH_OFFSET;
-
-  // Clamp to valid range
-  phValue = constrain(phValue, 0.0, 14.0);
-}
-
-void readTDS() {
-  // Take multiple samples
-  long total = 0;
-  for (int i = 0; i < 10; i++) {
-    total += analogRead(TDS_PIN);
-    delay(10);
-  }
-  float avgAnalog = total / 10.0;
-
-  // Convert to voltage
-  float voltage = avgAnalog * (TDS_VREF / 1023.0);
-
-  // Temperature compensation
-  float compensationCoefficient = 1.0 + TDS_TEMP_COEFF * (temperature - 25.0);
-  float compensatedVoltage = voltage / compensationCoefficient;
-
-  // Convert voltage to TDS (ppm)
-  // Formula from common TDS sensor modules
-  tdsValue = (133.42 * compensatedVoltage * compensatedVoltage * compensatedVoltage
-              - 255.86 * compensatedVoltage * compensatedVoltage
-              + 857.39 * compensatedVoltage) * 0.5;
-
-  if (tdsValue < 0) tdsValue = 0;
-}
-
-void readTurbidity() {
-  // Take multiple samples
-  long total = 0;
-  for (int i = 0; i < 10; i++) {
-    total += analogRead(TURBIDITY_PIN);
-    delay(10);
-  }
-  float avgAnalog = total / 10.0;
-
-  // Convert to voltage
-  float voltage = avgAnalog * (5.0 / 1023.0);
-
-  // Convert voltage to NTU
-  // Clean water ~4.2V, very turbid water ~0V
-  if (voltage >= TURB_CLEAN_V) {
-    turbidityNTU = 0;
-  } else {
-    turbidityNTU = map(voltage * 100, 0, TURB_CLEAN_V * 100, TURB_MAX_NTU, 0);
-  }
-
-  if (turbidityNTU < 0) turbidityNTU = 0;
-}
-
-void readFeedWeight() {
-  if (scale.is_ready()) {
-    feedWeight = scale.get_units(5); // Average of 5 readings
-    if (feedWeight < 0) feedWeight = 0;
-  }
-}
-
-void readBattery() {
-  int raw = analogRead(BATTERY_PIN);
-  float voltage = (raw / 1023.0) * 5.0 * BATTERY_DIVIDER_RATIO;
-
-  // Map voltage to percentage
-  batteryPercent = map(voltage * 100, BATTERY_MIN_V * 100, BATTERY_MAX_V * 100, 0, 100);
-  batteryPercent = constrain(batteryPercent, 0, 100);
-}
-
-void readSolar() {
-  int raw = analogRead(SOLAR_PIN);
-  float voltage = (raw / 1023.0) * 5.0 * 2.0; // Assuming same divider ratio
-  solarCharging = (voltage > SOLAR_THRESHOLD_V);
-}
-
-// ─── COMMUNICATION WITH ESP8266 ─────────────────────────────
-
-void sendSensorData() {
-  // Build JSON string to send to ESP8266
-  StaticJsonDocument<256> doc;
-  doc["cmd"] = "SENSOR_DATA";
-  doc["temp"] = round(temperature * 10.0) / 10.0;
-  doc["ph"] = round(phValue * 10.0) / 10.0;
-  doc["tds"] = round(tdsValue * 10.0) / 10.0;
-  doc["turb"] = round(turbidityNTU * 10.0) / 10.0;
-  doc["weight"] = round(feedWeight);
-  doc["batt"] = batteryPercent;
-  doc["solar"] = solarCharging;
-
-  String jsonStr;
-  serializeJson(doc, jsonStr);
-  espSerial.println(jsonStr);
-
-  Serial.print(F("Sent to ESP: "));
-  Serial.println(jsonStr);
-}
-
-void sendToESP(const char* message) {
-  espSerial.println(message);
-}
-
-// ─── COMMAND HANDLING ────────────────────────────────────────
-
-void handleCommand(String cmd) {
-  Serial.print(F("Received command: "));
-  Serial.println(cmd);
-
-  if (cmd.startsWith("START_FEED")) {
-    int durationSec = 0;
-    int colonIdx = cmd.indexOf(':');
-    if (colonIdx != -1) {
-      durationSec = cmd.substring(colonIdx + 1).toInt();
-    }
-    startFeeding(durationSec);
-    sendToESP("FEED_STARTED");
-  }
-  else if (cmd == "STOP_FEED") {
-    stopFeeding();
-    sendToESP("FEED_STOPPED");
-  }
-  else if (cmd == "READ_SENSORS") {
-    readAllSensors();
-    sendSensorData();
-  }
-  else if (cmd == "TARE_SCALE") {
-    scale.tare();
-    sendToESP("SCALE_TARED");
-    Serial.println(F("Scale tared!"));
-  }
-  else if (cmd == "PING") {
-    sendToESP("PONG");
-  }
-}
-
-// ─── FEEDING CONTROL ────────────────────────────────────────
-
-void startFeeding(int durationSec) {
-  if (!isFeeding) {
-    Serial.print(F("Starting feeding - opening dispenser..."));
-    if (durationSec > 0) {
-      Serial.print(F(" (Duration: "));
-      Serial.print(durationSec);
-      Serial.println(F("s)"));
-      feedDurationLimitMs = (unsigned long)durationSec * 1000UL;
+  // 2. Monitor HC-05 STATE pin (Pin 7)
+  bool btConnected = (digitalRead(HC05_STATE_PIN) == HIGH);
+  if (btConnected != lastBtState) {
+    lastBtState = btConnected;
+    if (btConnected) {
+      Serial.println(F("[BT] HC-05 Connected"));
+      sendStatusPacket();
     } else {
-      Serial.println(F(" (Continuous until STOP_FEED)"));
-      feedDurationLimitMs = 0;
+      Serial.println(F("[BT] HC-05 Disconnected"));
     }
-    feedServo.write(SERVO_OPEN);
-    isFeeding = true;
-    feedStartTime = millis();
+  }
+
+  // 3. Update non-blocking dispenser state machine
+  updateFeederStateMachine(now);
+
+  // 4. Check built-in RTC schedules (works even offline!)
+  checkRtcSchedules();
+
+  // 5. Periodic status heartbeat while connected
+  if (btConnected && (now - lastStatusHeartbeatMs >= 5000)) {
+    lastStatusHeartbeatMs = now;
+    sendStatusPacket();
   }
 }
 
-void stopFeeding() {
-  if (isFeeding) {
-    unsigned long elapsedMs = millis() - feedStartTime;
-    unsigned long durationSec = (elapsedMs + 500) / 1000;
-    Serial.println(F("Stopping feeding - closing dispenser gate..."));
-    feedServo.write(SERVO_CLOSED);
-    isFeeding = false;
-    feedDurationLimitMs = 0;
-
-    // Read weight after feeding to determine how much was dispensed
-    delay(500); // Let things settle
-    readFeedWeight();
-
-    // Notify ESP8266 that feeding is complete
-    StaticJsonDocument<192> doc;
-    doc["cmd"] = "FEED_COMPLETE";
-    doc["duration_sec"] = durationSec;
-    doc["weight_after"] = feedWeight;
-    String jsonStr;
-    serializeJson(doc, jsonStr);
-    espSerial.println(jsonStr);
-
-    Serial.print(F("Feeding complete. Total duration: "));
-    Serial.print(durationSec);
-    Serial.println(F("s."));
+// ─── NON-BLOCKING SERIAL PARSER ───────────────────────────────
+void pollSerialStream(Stream &port, String &buffer) {
+  while (port.available() > 0) {
+    char c = (char)port.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      buffer.trim();
+      if (buffer.length() > 0) {
+        handleCommand(buffer);
+      }
+      buffer = "";
+    } else if (buffer.length() < 320) {
+      buffer += c;
+    }
   }
+}
+
+// ─── COMMAND DISPATCHER ───────────────────────────────────────
+void handleCommand(const String &rawCmd) {
+  Serial.print(F("[CMD] "));
+  Serial.println(rawCmd);
+
+  if (rawCmd == "PING") {
+    emitJson("{\"evt\":\"PONG\",\"bt\":true}");
+    return;
+  }
+
+  if (rawCmd == "STATUS") {
+    sendStatusPacket();
+    return;
+  }
+
+  if (rawCmd.startsWith("START_FEED")) {
+    unsigned long durationSec = 0;
+    int colon = rawCmd.indexOf(':');
+    if (colon != -1) {
+      long parsed = rawCmd.substring(colon + 1).toInt();
+      if (parsed > 0) durationSec = (unsigned long)min(parsed, 300L);
+    }
+    startFeedingSequence(durationSec, "manual");
+    return;
+  }
+
+  if (rawCmd == "STOP_FEED") {
+    stopFeedingSequence();
+    return;
+  }
+
+  if (rawCmd == "EMERGENCY_STOP") {
+    emergencyStopAll();
+    emitAck("EMERGENCY_STOP", 1);
+    return;
+  }
+
+  if (rawCmd == "GATE_OPEN") {
+    if (currentState != STATE_IDLE) {
+      emitError("Cannot manually toggle gate while dispenser is active");
+      return;
+    }
+    openGate();
+    emitAck("GATE_OPEN", 1);
+    sendStatusPacket();
+    return;
+  }
+
+  if (rawCmd == "GATE_CLOSE") {
+    closeGate();
+    emitAck("GATE_CLOSE", 1);
+    sendStatusPacket();
+    return;
+  }
+
+  if (rawCmd.startsWith("BELT_TEST")) {
+    if (currentState != STATE_IDLE) {
+      emitError("Stop active feeding before testing belts");
+      return;
+    }
+    unsigned long sec = 3;
+    int colon = rawCmd.indexOf(':');
+    if (colon != -1) {
+      long parsed = rawCmd.substring(colon + 1).toInt();
+      if (parsed > 0) sec = (unsigned long)min(parsed, 60L);
+    }
+    startBeltTest(sec * 1000UL);
+    emitAck("BELT_TEST", (int)sec);
+    return;
+  }
+
+  if (rawCmd == "BELT_ON") {
+    if (currentState != STATE_IDLE) {
+      emitError("Stop active feeding before testing belts");
+      return;
+    }
+    startBeltTest(0);
+    emitAck("BELT_ON", 1);
+    return;
+  }
+
+  if (rawCmd == "BELT_OFF") {
+    if (currentState == STATE_BELT_TEST) {
+      stopConveyorBelts();
+      currentState = STATE_IDLE;
+    }
+    emitAck("BELT_OFF", 0);
+    sendStatusPacket();
+    return;
+  }
+
+  if (rawCmd.startsWith("SET_SPEED:")) {
+    int speed = rawCmd.substring(10).toInt();
+    if (speed < MIN_BELT_SPEED) speed = MIN_BELT_SPEED;
+    if (speed > 255) speed = 255;
+    beltSpeed = (uint8_t)speed;
+    if (beltsAreRunning) {
+      startConveyorBelts(beltSpeed);
+    }
+    saveConfigToEEPROM();
+    emitAck("SET_SPEED", beltSpeed);
+    sendStatusPacket();
+    return;
+  }
+
+  if (rawCmd.startsWith("SYNC_TIME:")) {
+    if (parseAndSetRtcTime(rawCmd.substring(10))) {
+      rtcSynced = true;
+      emitAck("SYNC_TIME", 1);
+      sendStatusPacket();
+    } else {
+      emitError("Invalid SYNC_TIME format");
+    }
+    return;
+  }
+
+  if (rawCmd.startsWith("SYNC_SCHEDULES:")) {
+    if (parseAndSaveSchedules(rawCmd.substring(15))) {
+      emitAck("SYNC_SCHEDULES", scheduleCount);
+      sendStatusPacket();
+    } else {
+      emitError("Invalid SYNC_SCHEDULES format");
+    }
+    return;
+  }
+
+  emitError("Unknown command");
+}
+
+// ─── FEEDING STATE MACHINE (NON-BLOCKING) ─────────────────────
+void startFeedingSequence(unsigned long durationSec, const String &trigger) {
+  if (currentState == STATE_SPINUP || currentState == STATE_DISPENSING) {
+    // Update timer if already feeding
+    feedDurationLimitMs = durationSec * 1000UL;
+    return;
+  }
+
+  // Stop any ongoing belt test cleanly
+  closeGate();
+  activeTrigger = trigger;
+  feedDurationLimitMs = durationSec * 1000UL;
+  stateStartMs = millis();
+  currentState = STATE_SPINUP;
+
+  // Step 1: Spin conveyor belts UP first so food doesn't jam on stationary belts
+  startConveyorBelts(beltSpeed);
+
+  char buf[128];
+  snprintf(
+    buf,
+    sizeof(buf),
+    "{\"evt\":\"FEED_STARTED\",\"trigger\":\"%s\",\"duration_sec\":%lu}",
+    activeTrigger.c_str(),
+    durationSec
+  );
+  emitJson(buf);
+  sendStatusPacket();
+}
+
+void stopFeedingSequence() {
+  if (currentState == STATE_SPINUP || currentState == STATE_DISPENSING) {
+    // Step 1 of shutdown: Close gate immediately, keep belts running to clear food
+    closeGate();
+    currentState = STATE_CLEARING;
+    stateStartMs = millis();
+    sendStatusPacket();
+  } else if (currentState == STATE_BELT_TEST) {
+    stopConveyorBelts();
+    currentState = STATE_IDLE;
+    sendStatusPacket();
+  }
+}
+
+void emergencyStopAll() {
+  closeGate();
+  stopConveyorBelts();
+  currentState = STATE_IDLE;
+  feedDurationLimitMs = 0;
+  sendStatusPacket();
+}
+
+void startBeltTest(unsigned long durationMs) {
+  closeGate();
+  beltTestLimitMs = durationMs;
+  stateStartMs = millis();
+  currentState = STATE_BELT_TEST;
+  startConveyorBelts(beltSpeed);
+  sendStatusPacket();
+}
+
+void updateFeederStateMachine(unsigned long now) {
+  switch (currentState) {
+    case STATE_IDLE:
+      break;
+
+    case STATE_SPINUP:
+      if (now - stateStartMs >= BELT_SPINUP_MS) {
+        openGate();
+        feedBeginMs = now;
+        stateStartMs = now;
+        currentState = STATE_DISPENSING;
+        sendStatusPacket();
+      }
+      break;
+
+    case STATE_DISPENSING:
+      if (feedDurationLimitMs > 0 && (now - feedBeginMs >= feedDurationLimitMs)) {
+        Serial.println(F("[FEED] Timed duration elapsed -> closing gate"));
+        stopFeedingSequence();
+      } else if (now - feedBeginMs >= MAX_SAFETY_FEED_MS) {
+        Serial.println(F("[FEED] Safety timeout reached -> stopping"));
+        stopFeedingSequence();
+      }
+      break;
+
+    case STATE_CLEARING:
+      if (now - stateStartMs >= BELT_CLEAR_MS) {
+        stopConveyorBelts();
+        currentState = STATE_IDLE;
+
+        unsigned long actualSec = (feedBeginMs > 0)
+            ? ((now - feedBeginMs - BELT_CLEAR_MS + 500) / 1000UL)
+            : 0;
+        if (actualSec == 0 && feedDurationLimitMs > 0) {
+          actualSec = feedDurationLimitMs / 1000UL;
+        }
+        feedBeginMs = 0;
+        feedDurationLimitMs = 0;
+
+        char buf[140];
+        snprintf(
+          buf,
+          sizeof(buf),
+          "{\"evt\":\"FEED_COMPLETE\",\"trigger\":\"%s\",\"duration_sec\":%lu}",
+          activeTrigger.c_str(),
+          actualSec
+        );
+        emitJson(buf);
+        sendStatusPacket();
+      }
+      break;
+
+    case STATE_BELT_TEST:
+      if (beltTestLimitMs > 0 && (now - stateStartMs >= beltTestLimitMs)) {
+        stopConveyorBelts();
+        currentState = STATE_IDLE;
+        beltTestLimitMs = 0;
+        sendStatusPacket();
+      }
+      break;
+  }
+}
+
+// ─── ACTUATOR PRIMITIVES ──────────────────────────────────────
+void openGate() {
+  gateServo.write(SERVO_OPEN_ANGLE);
+  gateIsOpen = true;
+}
+
+void closeGate() {
+  gateServo.write(SERVO_CLOSED_ANGLE);
+  gateIsOpen = false;
+}
+
+void startConveyorBelts(uint8_t pwmSpeed) {
+  // Belt A (Motors 1 & 2)
+  digitalWrite(MOTOR_IN1_PIN, BELT_A_INVERT ? LOW : HIGH);
+  digitalWrite(MOTOR_IN2_PIN, BELT_A_INVERT ? HIGH : LOW);
+  analogWrite(MOTOR_ENA_PIN, pwmSpeed);
+
+  // Belt B (Motors 3 & 4)
+  digitalWrite(MOTOR_IN3_PIN, BELT_B_INVERT ? LOW : HIGH);
+  digitalWrite(MOTOR_IN4_PIN, BELT_B_INVERT ? HIGH : LOW);
+  analogWrite(MOTOR_ENB_PIN, pwmSpeed);
+
+  beltsAreRunning = true;
+}
+
+void stopConveyorBelts() {
+  analogWrite(MOTOR_ENA_PIN, 0);
+  analogWrite(MOTOR_ENB_PIN, 0);
+  digitalWrite(MOTOR_IN1_PIN, LOW);
+  digitalWrite(MOTOR_IN2_PIN, LOW);
+  digitalWrite(MOTOR_IN3_PIN, LOW);
+  digitalWrite(MOTOR_IN4_PIN, LOW);
+  beltsAreRunning = false;
+}
+
+// ─── RTC & SCHEDULE ENGINE ────────────────────────────────────
+int dayOfWeekToInt(DayOfWeek d) {
+  for (int i = 0; i < 7; i++) {
+    if (d == RTC_DAYS[i]) return i; // 0=Sun .. 6=Sat
+  }
+  return 0;
+}
+
+bool parseAndSetRtcTime(const String &csv) {
+  // Expected: YYYY,MM,DD,HH,mm,ss,wday (wday: 0=Sun..6=Sat)
+  int vals[7];
+  int start = 0;
+  for (int i = 0; i < 7; i++) {
+    int comma = csv.indexOf(',', start);
+    if (i < 6 && comma == -1) return false;
+    String token = (comma == -1) ? csv.substring(start) : csv.substring(start, comma);
+    vals[i] = token.toInt();
+    start = comma + 1;
+  }
+
+  int year = vals[0];
+  int month = vals[1];
+  int day = vals[2];
+  int hour = vals[3];
+  int minute = vals[4];
+  int second = vals[5];
+  int wday = vals[6];
+
+  if (year < 2024 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return false;
+  if (wday < 0 || wday > 6) return false;
+
+  RTCTime t(
+    day,
+    RTC_MONTHS[month - 1],
+    year,
+    hour,
+    minute,
+    second,
+    RTC_DAYS[wday],
+    SaveLight::SAVING_TIME_INACTIVE
+  );
+  RTC.setTime(t);
+  return true;
+}
+
+bool parseAndSaveSchedules(const String &payload) {
+  // Format: <count>;<HH:mm>,<dayMask>,<durSec>;...
+  int firstSemi = payload.indexOf(';');
+  int count = (firstSemi == -1)
+      ? payload.toInt()
+      : payload.substring(0, firstSemi).toInt();
+
+  if (count < 0) return false;
+  if (count > MAX_SCHEDULES) count = MAX_SCHEDULES;
+
+  scheduleCount = 0;
+  if (count > 0 && firstSemi != -1) {
+    int cursor = firstSemi + 1;
+    while (cursor < (int)payload.length() && scheduleCount < count) {
+      int nextSemi = payload.indexOf(';', cursor);
+      String item = (nextSemi == -1)
+          ? payload.substring(cursor)
+          : payload.substring(cursor, nextSemi);
+
+      int c1 = item.indexOf(',');
+      int c2 = item.indexOf(',', c1 + 1);
+      int colon = item.indexOf(':');
+      if (colon > 0 && c1 > colon && c2 > c1) {
+        FeedSchedule s;
+        s.hour = (uint8_t)item.substring(0, colon).toInt();
+        s.minute = (uint8_t)item.substring(colon + 1, c1).toInt();
+        s.dayMask = (uint8_t)item.substring(c1 + 1, c2).toInt();
+        s.durationSec = (uint16_t)constrain(item.substring(c2 + 1).toInt(), 1, 300);
+        s.active = 1;
+        schedules[scheduleCount++] = s;
+      }
+
+      if (nextSemi == -1) break;
+      cursor = nextSemi + 1;
+    }
+  }
+
+  saveConfigToEEPROM();
+  return true;
+}
+
+void checkRtcSchedules() {
+  if (!rtcSynced || scheduleCount == 0 || currentState != STATE_IDLE) return;
+
+  RTCTime nowRtc;
+  RTC.getTime(nowRtc);
+
+  int wday = dayOfWeekToInt(nowRtc.getDayOfWeek());
+  int hr = nowRtc.getHour();
+  int mn = nowRtc.getMinutes();
+
+  int currentMinuteStamp = (wday * 1440) + (hr * 60) + mn;
+  if (currentMinuteStamp == lastScheduleTriggerMinute) {
+    return; // Already checked/triggered this minute
+  }
+
+  for (uint8_t i = 0; i < scheduleCount; i++) {
+    if (!schedules[i].active) continue;
+    bool dayMatches = (schedules[i].dayMask & (1 << wday)) != 0;
+    if (dayMatches && schedules[i].hour == hr && schedules[i].minute == mn) {
+      lastScheduleTriggerMinute = currentMinuteStamp;
+      Serial.println(F("[RTC] Schedule matched! Starting feeding..."));
+      startFeedingSequence(schedules[i].durationSec, "scheduled");
+      break;
+    }
+  }
+}
+
+// ─── EEPROM PERSISTENCE ───────────────────────────────────────
+void loadConfigFromEEPROM() {
+  PersistentConfig cfg;
+  EEPROM.get(EEPROM_ADDR, cfg);
+  if (cfg.magic == EEPROM_MAGIC) {
+    beltSpeed = constrain(cfg.beltSpeed, MIN_BELT_SPEED, 255);
+    scheduleCount = min((int)cfg.scheduleCount, MAX_SCHEDULES);
+    for (uint8_t i = 0; i < scheduleCount; i++) {
+      schedules[i] = cfg.schedules[i];
+    }
+    Serial.print(F("[EEPROM] Restored "));
+    Serial.print(scheduleCount);
+    Serial.println(F(" schedule(s)."));
+  } else {
+    beltSpeed = DEFAULT_BELT_SPEED;
+    scheduleCount = 0;
+  }
+}
+
+void saveConfigToEEPROM() {
+  PersistentConfig cfg;
+  cfg.magic = EEPROM_MAGIC;
+  cfg.beltSpeed = beltSpeed;
+  cfg.scheduleCount = scheduleCount;
+  for (uint8_t i = 0; i < MAX_SCHEDULES; i++) {
+    cfg.schedules[i] = (i < scheduleCount) ? schedules[i] : FeedSchedule{0, 0, 0, 0, 0};
+  }
+  EEPROM.put(EEPROM_ADDR, cfg);
+}
+
+// ─── TELEMETRY & JSON HELPERS ─────────────────────────────────
+const char* stateToString(FeederState s) {
+  switch (s) {
+    case STATE_IDLE:       return "IDLE";
+    case STATE_SPINUP:     return "SPINUP";
+    case STATE_DISPENSING: return "DISPENSING";
+    case STATE_CLEARING:   return "CLEARING";
+    case STATE_BELT_TEST:  return "BELT_TEST";
+    default:               return "UNKNOWN";
+  }
+}
+
+void emitJson(const char* json) {
+  Serial1.println(json);
+  Serial.print(F("[TX] "));
+  Serial.println(json);
+}
+
+void sendReadyPacket() {
+  emitJson("{\"evt\":\"READY\",\"fw\":\"2.0-hc05\"}");
+}
+
+void sendStatusPacket() {
+  bool bt = (digitalRead(HC05_STATE_PIN) == HIGH);
+  char buf[192];
+  snprintf(
+    buf,
+    sizeof(buf),
+    "{\"evt\":\"STATUS\",\"state\":\"%s\",\"gate\":%s,\"belts\":%s,\"speed\":%u,\"bt\":%s,\"rtc\":%s,\"scheds\":%u}",
+    stateToString(currentState),
+    gateIsOpen ? "true" : "false",
+    beltsAreRunning ? "true" : "false",
+    beltSpeed,
+    bt ? "true" : "false",
+    rtcSynced ? "true" : "false",
+    scheduleCount
+  );
+  emitJson(buf);
+}
+
+void emitAck(const char* cmdName, int val) {
+  char buf[112];
+  snprintf(
+    buf,
+    sizeof(buf),
+    "{\"evt\":\"ACK\",\"cmd\":\"%s\",\"val\":%d}",
+    cmdName,
+    val
+  );
+  emitJson(buf);
+}
+
+void emitError(const char* msg) {
+  char buf[140];
+  snprintf(buf, sizeof(buf), "{\"evt\":\"ERR\",\"msg\":\"%s\"}", msg);
+  emitJson(buf);
 }

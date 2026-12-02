@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
 import '../models/feeding_schedule.dart';
+import '../services/bluetooth_service.dart';
 import '../services/firestore_service.dart';
 import '../theme/app_theme.dart';
 
 class ScheduleScreen extends StatefulWidget {
-  const ScheduleScreen({super.key});
+  const ScheduleScreen({super.key, this.onOpenHardware});
+
+  final VoidCallback? onOpenHardware;
 
   @override
   State<ScheduleScreen> createState() => _ScheduleScreenState();
@@ -12,6 +15,13 @@ class ScheduleScreen extends StatefulWidget {
 
 class _ScheduleScreenState extends State<ScheduleScreen> {
   final FirestoreService _firestoreService = FirestoreService();
+  final AquaBluetoothService _bt = AquaBluetoothService.instance;
+
+  Future<void> _syncArduinoIfConnected() async {
+    if (_bt.isConnected) {
+      await _bt.syncTimeAndSchedules();
+    }
+  }
 
   static const List<String> _allDays = [
     'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'
@@ -280,6 +290,7 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                                   }),
                                 durationSeconds: durationSeconds,
                               );
+                              await _syncArduinoIfConnected();
                               if (context.mounted) Navigator.pop(context);
                             },
                       icon: const Icon(Icons.save_rounded),
@@ -311,8 +322,103 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
             const Text('Schedules'),
           ],
         ),
+        actions: [
+          ListenableBuilder(
+            listenable: _bt,
+            builder: (context, _) {
+              return IconButton(
+                icon: Icon(
+                  Icons.sync_rounded,
+                  color: _bt.isConnected ? AppTheme.accentCyan : Colors.white30,
+                ),
+                tooltip: _bt.isConnected
+                    ? 'Push schedules to Arduino RTC'
+                    : 'Connect HC-05 to sync',
+                onPressed: _bt.isConnected
+                    ? () async {
+                        final ok = await _bt.syncTimeAndSchedules();
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(ok
+                                ? 'Schedules synced to Arduino!'
+                                : 'Sync failed — check HC-05 connection'),
+                            backgroundColor: ok
+                                ? AppTheme.successGreen
+                                : AppTheme.errorRed,
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                      }
+                    : widget.onOpenHardware,
+              );
+            },
+          ),
+        ],
       ),
-      body: StreamBuilder<List<FeedingSchedule>>(
+      body: Column(
+        children: [
+          ListenableBuilder(
+            listenable: _bt,
+            builder: (context, _) {
+              final connected = _bt.isConnected;
+              return Container(
+                margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: (connected
+                          ? AppTheme.successGreen
+                          : AppTheme.warningAmber)
+                      .withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: (connected
+                            ? AppTheme.successGreen
+                            : AppTheme.warningAmber)
+                        .withValues(alpha: 0.3),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      connected
+                          ? Icons.bluetooth_connected_rounded
+                          : Icons.bluetooth_disabled_rounded,
+                      size: 16,
+                      color: connected
+                          ? AppTheme.successGreen
+                          : AppTheme.warningAmber,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        connected
+                            ? 'HC-05 connected — changes auto-sync to Arduino (${_bt.arduinoScheduleCount} active on MCU)'
+                            : 'Connect HC-05 to sync schedules to Arduino clock',
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 12),
+                      ),
+                    ),
+                    if (!connected && widget.onOpenHardware != null)
+                      TextButton(
+                        onPressed: widget.onOpenHardware,
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: const Text('Connect',
+                            style: TextStyle(
+                                color: AppTheme.warningAmber, fontSize: 12)),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+          Expanded(
+            child: StreamBuilder<List<FeedingSchedule>>(
         stream: _firestoreService.streamSchedules(),
         builder: (context, snapshot) {
           if (snapshot.hasError) {
@@ -391,6 +497,9 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
           );
         },
       ),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _showAddScheduleSheet,
         icon: const Icon(Icons.add),
@@ -413,9 +522,10 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
         ),
         child: const Icon(Icons.delete, color: AppTheme.errorRed),
       ),
-      onDismissed: (_) {
+      onDismissed: (_) async {
         if (schedule.id != null) {
-          _firestoreService.deleteSchedule(schedule.id!);
+          await _firestoreService.deleteSchedule(schedule.id!);
+          await _syncArduinoIfConnected();
         }
       },
       child: Card(
@@ -488,11 +598,12 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                   // Toggle switch
                   Switch(
                     value: schedule.active,
-                    onChanged: (value) {
+                    onChanged: (value) async {
                       if (schedule.id != null) {
-                        _firestoreService.updateScheduleActive(
+                        await _firestoreService.updateScheduleActive(
                           schedule.id!, value,
                         );
+                        await _syncArduinoIfConnected();
                       }
                     },
                   ),

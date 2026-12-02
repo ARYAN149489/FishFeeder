@@ -5,11 +5,39 @@ import '../models/feeding_schedule.dart';
 import '../models/feeding_event.dart';
 
 class FirestoreService {
-  final FirebaseFirestore _db = FirebaseFirestore.instance;
+  FirestoreService({FirebaseFirestore? firestore})
+      : _dbOverride = firestore;
+
+  final FirebaseFirestore? _dbOverride;
+  FirebaseFirestore get _db => _dbOverride ?? FirebaseFirestore.instance;
   static const String deviceId = 'device_001';
 
   // Base path for the device
   String get _devicePath => 'devices/$deviceId';
+
+  // ──────────────────────────────────────────────
+  // Device Metadata
+  // ──────────────────────────────────────────────
+
+  /// Update device connection status and paired HC-05 metadata in Firestore
+  Future<void> updateDeviceStatus({
+    required bool bluetoothConnected,
+    String? deviceName,
+    String? deviceAddress,
+    String? feederState,
+    int? beltSpeed,
+  }) async {
+    final data = <String, dynamic>{
+      'bluetooth_connected': bluetoothConnected,
+      'last_seen': FieldValue.serverTimestamp(),
+    };
+    if (deviceName != null) data['bt_device_name'] = deviceName;
+    if (deviceAddress != null) data['bt_device_address'] = deviceAddress;
+    if (feederState != null) data['feeder_state'] = feederState;
+    if (beltSpeed != null) data['belt_speed'] = beltSpeed;
+
+    await _db.doc(_devicePath).set(data, SetOptions(merge: true));
+  }
 
   // ──────────────────────────────────────────────
   // Sensor Readings
@@ -28,21 +56,57 @@ class FirestoreService {
     });
   }
 
+  /// Upload a sensor reading received from Arduino over Bluetooth HC-05
+  Future<void> saveSensorReading({
+    required double temperature,
+    required double ph,
+    required double turbidity,
+    required double tds,
+    required double feedWeight,
+    required int batteryPercent,
+    required bool solarCharging,
+  }) async {
+    await _db.collection('$_devicePath/sensor_readings').add({
+      'temperature': temperature,
+      'ph': ph,
+      'turbidity': turbidity,
+      'tds': tds,
+      'feed_weight': feedWeight,
+      'battery_percent': batteryPercent,
+      'solar_charging': solarCharging,
+      'timestamp': FieldValue.serverTimestamp(),
+    });
+  }
+
   // ──────────────────────────────────────────────
   // Commands
   // ──────────────────────────────────────────────
 
-  /// Send a feeding command ("start_feeding" or "stop_feeding") with optional duration in seconds
-  Future<void> sendCommand(String type, {int? durationSeconds}) async {
+  /// Record or send a feeding command ("start_feeding" or "stop_feeding")
+  /// Returns the created document ID so its status can be updated when Bluetooth ACKs.
+  Future<String> sendCommand(
+    String type, {
+    int? durationSeconds,
+    String initialStatus = 'pending',
+  }) async {
     final data = <String, dynamic>{
       'type': type,
-      'status': 'pending',
+      'status': initialStatus,
       'created_at': FieldValue.serverTimestamp(),
     };
     if (durationSeconds != null && durationSeconds > 0) {
       data['duration_seconds'] = durationSeconds;
     }
-    await _db.collection('$_devicePath/commands').add(data);
+    final ref = await _db.collection('$_devicePath/commands').add(data);
+    return ref.id;
+  }
+
+  /// Update a command's lifecycle status ("pending" -> "acknowledged" -> "completed")
+  Future<void> updateCommandStatus(String commandId, String status) async {
+    await _db
+        .collection('$_devicePath/commands')
+        .doc(commandId)
+        .update({'status': status});
   }
 
   /// Stream the most recent command to observe device state/status
@@ -70,15 +134,26 @@ class FirestoreService {
             .toList());
   }
 
+  /// Fetch active schedules once (e.g. for syncing to Arduino over Bluetooth)
+  Future<List<FeedingSchedule>> getActiveSchedules() async {
+    final snapshot = await _db
+        .collection('$_devicePath/schedules')
+        .where('active', isEqualTo: true)
+        .get();
+    return snapshot.docs
+        .map((doc) => FeedingSchedule.fromFirestore(doc))
+        .toList();
+  }
+
   /// Add a new feeding schedule with duration in seconds
-  Future<void> addSchedule({
+  Future<String> addSchedule({
     required String time,
     required List<String> days,
     required int durationSeconds,
     double? quantityGrams,
   }) async {
     final grams = quantityGrams ?? (durationSeconds * 5.0);
-    await _db.collection('$_devicePath/schedules').add({
+    final ref = await _db.collection('$_devicePath/schedules').add({
       'time': time,
       'days': days,
       'duration_seconds': durationSeconds,
@@ -86,6 +161,7 @@ class FirestoreService {
       'active': true,
       'created_at': FieldValue.serverTimestamp(),
     });
+    return ref.id;
   }
 
   /// Toggle schedule active state
@@ -107,6 +183,24 @@ class FirestoreService {
   // ──────────────────────────────────────────────
   // Feeding History
   // ──────────────────────────────────────────────
+
+  /// Log a completed feeding event (called when Arduino finishes dispensing via HC-05)
+  Future<void> logFeedingEvent({
+    required double quantityGrams,
+    int? durationSeconds,
+    required String trigger,
+    required bool success,
+    String? scheduleId,
+  }) async {
+    await _db.collection('$_devicePath/feeding_history').add({
+      'quantity_grams': quantityGrams,
+      'duration_seconds': ?durationSeconds,
+      'trigger': trigger,
+      'success': success,
+      'timestamp': FieldValue.serverTimestamp(),
+      'schedule_id': ?scheduleId,
+    });
+  }
 
   /// Stream feeding history (most recent first)
   Stream<List<FeedingEvent>> streamFeedingHistory({int limit = 50}) {
