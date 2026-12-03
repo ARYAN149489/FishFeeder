@@ -32,12 +32,12 @@
 ### C. L298N Motor Driver (4 BO Motors → 2 Conveyor Belts)
 | L298N Pin | Arduino Uno R4 Minima Pin | Purpose |
 |---|---|---|
-| **IN1** | **Pin 2** | Conveyor Belt A direction |
+| **IN1** | **Pin 2** | Conveyor Belt A direction (`HIGH/LOW` clockwise) |
 | **IN2** | **Pin 3** | Conveyor Belt A direction |
-| **IN3** | **Pin 4** | Conveyor Belt B direction |
+| **IN3** | **Pin 4** | Conveyor Belt B direction (`LOW/HIGH` anticlockwise) |
 | **IN4** | **Pin 5** | Conveyor Belt B direction |
 | **ENA** | **Pin 9 (PWM)** | Conveyor Belt A throwing speed (`0–255`) |
-| **ENB** | **Pin 10 (PWM)** | Conveyor Belt B throwing speed (`0–255`) |
+| **ENB** | **Pin 6 (PWM)** | Conveyor Belt B throwing speed (`0–255`) |
 | **12V / VS** | Battery `+` (e.g. 7.4V–12V Li-ion/LiPo/Lead-Acid) | **Never** power 4 BO motors from Arduino's 5V pin |
 | **GND** | Battery `-` AND Arduino `GND` | **Common ground is mandatory** |
 

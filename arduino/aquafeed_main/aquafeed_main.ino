@@ -15,15 +15,15 @@
  *     Pin 8       -> Servo Signal (Orange/Yellow wire)
  *
  *   L298N Motor Driver (4 BO Motors driving 2 Conveyor Belts):
- *     Pin 2       -> IN1 (Motor A / Conveyor 1 direction)
+ *     Pin 2       -> IN1 (Motor A / Conveyor 1 direction - Clockwise)
  *     Pin 3       -> IN2 (Motor A / Conveyor 1 direction)
- *     Pin 4       -> IN3 (Motor B / Conveyor 2 direction)
+ *     Pin 4       -> IN3 (Motor B / Conveyor 2 direction - Anticlockwise)
  *     Pin 5       -> IN4 (Motor B / Conveyor 2 direction)
  *     Pin 9 (PWM) -> ENA (Motor A speed)
- *     Pin 10 (PWM)-> ENB (Motor B speed)
+ *     Pin 6 (PWM) -> ENB (Motor B speed)
  *
  *   Free Pins Reserved for Phase 2 Water Sensors:
- *     A1 (pH), A2 (TDS), A3 (Turbidity), Pin 6 / 11 / 13 / A0 / A4 / A5
+ *     A1 (pH), A2 (TDS), A3 (Turbidity), Pin 10 / 11 / 13 / A0 / A4 / A5
  *     (Note: Temp & HX711 pins were reassigned to motor driver; re-wire to free pins in Phase 2)
  */
 
@@ -32,26 +32,27 @@
 #include <EEPROM.h>
 
 // ─── PIN DEFINITIONS ──────────────────────────────────────────
-#define HC05_STATE_PIN    7
-#define HC05_EN_PIN       12
-#define SERVO_PIN         8
+#define USE_HC05_STATE_PIN 0   // Set to 1 only if HC-05 STATE pin is wired to Pin 7
+#define HC05_STATE_PIN     7
+#define HC05_EN_PIN        12
+#define SERVO_PIN          8
 
-#define MOTOR_IN1_PIN     2
-#define MOTOR_IN2_PIN     3
-#define MOTOR_IN3_PIN     4
-#define MOTOR_IN4_PIN     5
-#define MOTOR_ENA_PIN     9
-#define MOTOR_ENB_PIN     10
+#define MOTOR_IN1_PIN      2
+#define MOTOR_IN2_PIN      3
+#define MOTOR_IN3_PIN      4
+#define MOTOR_IN4_PIN      5
+#define MOTOR_ENA_PIN      9
+#define MOTOR_ENB_PIN      6
 
 // ─── MECHANISM TUNING CONSTANTS ───────────────────────────────
-#define SERVO_CLOSED_ANGLE     0      // Gate closed position (degrees)
-#define SERVO_OPEN_ANGLE       90     // Gate open position (degrees)
+#define SERVO_CLOSED_ANGLE     90     // Gate closed / startup position (degrees)
+#define SERVO_OPEN_ANGLE       30     // Gate open position (degrees)
 
-// Flip to true if a conveyor belt spins backward!
+// Conveyor 1 runs Clockwise (IN1=H, IN2=L); Conveyor 2 runs Anticlockwise (IN3=L, IN4=H)
 #define BELT_A_INVERT          false
-#define BELT_B_INVERT          false
+#define BELT_B_INVERT          true
 
-#define DEFAULT_BELT_SPEED     220    // PWM 0..255 (default ~86% power)
+#define DEFAULT_BELT_SPEED     200    // PWM 0..255 (matches hardware team tuning)
 #define MIN_BELT_SPEED         80     // Below ~80 BO motors usually stall
 #define BELT_SPINUP_MS         500    // Spin belts 0.5s BEFORE gate opens
 #define BELT_CLEAR_MS          1500   // Keep belts spinning 1.5s AFTER gate closes
@@ -138,7 +139,9 @@ void setup() {
   // HC-05 Control Pins
   pinMode(HC05_EN_PIN, OUTPUT);
   digitalWrite(HC05_EN_PIN, LOW); // LOW = normal transparent UART mode
+#if USE_HC05_STATE_PIN
   pinMode(HC05_STATE_PIN, INPUT);
+#endif
 
   // Motor Driver Pins
   pinMode(MOTOR_IN1_PIN, OUTPUT);
@@ -159,7 +162,11 @@ void setup() {
   // Restore saved belt speed and schedules from EEPROM
   loadConfigFromEEPROM();
 
+#if USE_HC05_STATE_PIN
   lastBtState = (digitalRead(HC05_STATE_PIN) == HIGH);
+#else
+  lastBtState = true;
+#endif
 
   Serial.println(F("AquaFeed Uno R4 Minima Ready (HC-05 Serial1)."));
   sendReadyPacket();
@@ -173,7 +180,8 @@ void loop() {
   pollSerialStream(Serial1, btRxBuffer);
   pollSerialStream(Serial, usbRxBuffer);
 
-  // 2. Monitor HC-05 STATE pin (Pin 7)
+  // 2. Monitor HC-05 STATE pin (only when USE_HC05_STATE_PIN == 1)
+#if USE_HC05_STATE_PIN
   bool btConnected = (digitalRead(HC05_STATE_PIN) == HIGH);
   if (btConnected != lastBtState) {
     lastBtState = btConnected;
@@ -184,6 +192,9 @@ void loop() {
       Serial.println(F("[BT] HC-05 Disconnected"));
     }
   }
+#else
+  bool btConnected = true;
+#endif
 
   // 3. Update non-blocking dispenser state machine
   updateFeederStateMachine(now);
@@ -670,7 +681,11 @@ void sendReadyPacket() {
 }
 
 void sendStatusPacket() {
+#if USE_HC05_STATE_PIN
   bool bt = (digitalRead(HC05_STATE_PIN) == HIGH);
+#else
+  bool bt = true;
+#endif
   char buf[192];
   snprintf(
     buf,
