@@ -1,29 +1,51 @@
 /*
- * AquaFeed — Dedicated Hopper Gate Servo Node (Arduino Uno R4 Minima + HC-05)
- * ===========================================================================
- * Flash this ONCE to the Servo Gate Arduino.
- *
- * Pin Assignments:
- *   Servo Signal -> Pin 8 (Closed: 90 deg, Open: 30 deg — adjust below if needed)
- *   HC-05        -> Serial1 (Pin 0 RX1, Pin 1 TX1 @ 9600 baud)
+ * AquaFeed — Arduino 2 Node: Conveyor Belt 2 + Hopper Gate Servo
+ * ==============================================================
+ * Matches your exact tested Arduino 2 wiring & pins:
+ *   L298N Motor Driver (Conveyor 2):
+ *     ENA -> Pin 5 (PWM) | IN1 -> Pin 2 | IN2 -> Pin 3
+ *     ENB -> Pin 6 (PWM) | IN3 -> Pin 4 | IN4 -> Pin 7
+ *     Default PWM Speed: 180
+ *   SG90 Gate Servo:
+ *     Signal -> Pin 9 (0 deg = closed, 90 deg = open)
+ *   HC-05 Bluetooth:
+ *     Serial1 (Pin 0 RX1, Pin 1 TX1 @ 9600 baud)
  *
  * Supports BOTH:
  *   1. AquaFeed Android App protocol (START_FEED, START_FEED:<sec>, STOP_FEED,
- *      EMERGENCY_STOP, GATE_OPEN, GATE_CLOSE, SYNC_TIME, SYNC_SCHEDULES)
- *   2. Single-char commands ('6' = open 30 deg, '7' = 60 deg, '0' = close 90 deg)
+ *      EMERGENCY_STOP, GATE_OPEN, GATE_CLOSE, BELT_TEST:<sec>, BELT_ON, BELT_OFF,
+ *      SET_SPEED:<60-255>, SYNC_TIME, SYNC_SCHEDULES)
+ *   2. Your exact single-char commands ('1'=motors ON, '0'=motors OFF,
+ *      '2'=gate 90 deg open, '3'=gate 0 deg close) for Serial Bluetooth Terminal!
  */
 
 #include <Servo.h>
 #include <RTC.h>
 #include <EEPROM.h>
 
-#define SERVO_PIN          8
-#define SERVO_CLOSED_ANGLE 90
-#define SERVO_OPEN_ANGLE   30
+// ─── PINS (MATCHING YOUR EXACT ARDUINO 2 WIRING) ──────────────
+const int ENA = 5;
+const int IN1 = 2;
+const int IN2 = 3;
+
+const int ENB = 6;
+const int IN3 = 4;
+const int IN4 = 7;
+
+const int servoPin = 9;
+
+#define SERVO_CLOSED_ANGLE 0
+#define SERVO_OPEN_ANGLE   90
+
+#define DEFAULT_SPEED      180
+#define MIN_SPEED          60
+#define BELT_SPINUP_MS     400
+#define BELT_CLEAR_MS      1500
 #define MAX_SAFETY_MS      300000
 
+// ─── EEPROM & SCHEDULES ───────────────────────────────────────
 #define MAX_SCHEDULES      10
-#define EEPROM_MAGIC       0x5E42
+#define EEPROM_MAGIC       0xA242
 
 struct FeedSchedule {
   uint8_t hour;
@@ -33,16 +55,33 @@ struct FeedSchedule {
   uint8_t active;
 };
 
-struct ServoConfig {
+struct Node2Config {
   uint16_t magic;
+  uint8_t speed;
   uint8_t scheduleCount;
   FeedSchedule schedules[MAX_SCHEDULES];
 };
 
+// ─── STATE MACHINE ────────────────────────────────────────────
+enum NodeState {
+  STATE_IDLE,
+  STATE_SPINUP,
+  STATE_DISPENSING,
+  STATE_CLEARING,
+  STATE_BELT_TEST
+};
+
 Servo gateServo;
+NodeState currentState = STATE_IDLE;
+
+uint8_t beltSpeed = DEFAULT_SPEED;
 bool gateOpen = false;
-unsigned long openStartMs = 0;
-unsigned long openLimitMs = 0;
+bool beltsRunning = false;
+
+unsigned long stateStartMs = 0;
+unsigned long feedBeginMs = 0;
+unsigned long feedLimitMs = 0;
+unsigned long beltTestLimitMs = 0;
 String activeTrigger = "manual";
 
 bool rtcSynced = false;
@@ -70,14 +109,22 @@ void setup() {
   Serial.begin(115200);
   Serial1.begin(9600);
 
-  gateServo.attach(SERVO_PIN);
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(ENB, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  stopMotors();
+
+  gateServo.attach(servoPin);
   closeGate();
 
   RTC.begin();
   loadConfig();
 
-  Serial.println(F("AquaFeed Servo Gate Node Ready."));
-  emitJson("{\"evt\":\"READY\",\"node\":\"servo\"}");
+  Serial.println(F("AquaFeed Arduino 2 (Conveyor 2 + Servo Pin 9) Ready."));
+  emitJson("{\"evt\":\"READY\",\"node\":\"conveyor2_servo\"}");
 }
 
 void loop() {
@@ -86,14 +133,7 @@ void loop() {
   pollStream(Serial1, btBuffer);
   pollStream(Serial, usbBuffer);
 
-  if (gateOpen) {
-    if (openLimitMs > 0 && (now - openStartMs >= openLimitMs)) {
-      closeGateAndReport();
-    } else if (now - openStartMs >= MAX_SAFETY_MS) {
-      closeGateAndReport();
-    }
-  }
-
+  updateStateMachine(now);
   checkRtcSchedules();
 
   if (now - lastHeartbeatMs >= 5000) {
@@ -106,10 +146,12 @@ void pollStream(Stream &port, String &buf) {
   while (port.available() > 0) {
     char c = (char)port.read();
 
-    if (buf.length() == 0 && (c == '6' || c == '7' || c == '0')) {
-      if (c == '6') openGateTimed(0, "manual");
-      else if (c == '7') { gateServo.write(60); gateOpen = true; sendStatus(); }
-      else closeGateAndReport();
+    // Support direct single-char test commands when buffer is empty
+    if (buf.length() == 0 && (c == '1' || c == '0' || c == '2' || c == '3')) {
+      if (c == '1') { startMotors(); sendStatus(); }
+      else if (c == '0') { stopMotors(); currentState = STATE_IDLE; sendStatus(); }
+      else if (c == '2') { openGate(); sendStatus(); }
+      else if (c == '3') { closeGate(); sendStatus(); }
       continue;
     }
 
@@ -125,6 +167,11 @@ void pollStream(Stream &port, String &buf) {
 }
 
 void handleCommand(const String &cmd) {
+  if (cmd == "1") { startMotors(); sendStatus(); return; }
+  if (cmd == "0") { stopMotors(); currentState = STATE_IDLE; sendStatus(); return; }
+  if (cmd == "2") { openGate(); sendStatus(); return; }
+  if (cmd == "3") { closeGate(); sendStatus(); return; }
+
   if (cmd == "PING") { emitJson("{\"evt\":\"PONG\",\"bt\":true}"); return; }
   if (cmd == "STATUS") { sendStatus(); return; }
 
@@ -135,13 +182,22 @@ void handleCommand(const String &cmd) {
       long p = cmd.substring(colon + 1).toInt();
       if (p > 0) sec = (unsigned long)min(p, 300L);
     }
-    openGateTimed(sec, "manual");
+    startFeedingSequence(sec, "manual");
     return;
   }
 
-  if (cmd == "STOP_FEED" || cmd == "EMERGENCY_STOP") {
-    closeGateAndReport();
-    if (cmd == "EMERGENCY_STOP") emitAck("EMERGENCY_STOP", 1);
+  if (cmd == "STOP_FEED") {
+    stopFeedingSequence();
+    return;
+  }
+
+  if (cmd == "EMERGENCY_STOP") {
+    closeGate();
+    stopMotors();
+    currentState = STATE_IDLE;
+    feedLimitMs = 0;
+    emitAck("EMERGENCY_STOP", 1);
+    sendStatus();
     return;
   }
 
@@ -155,6 +211,53 @@ void handleCommand(const String &cmd) {
   if (cmd == "GATE_CLOSE") {
     closeGate();
     emitAck("GATE_CLOSE", 1);
+    sendStatus();
+    return;
+  }
+
+  if (cmd.startsWith("BELT_TEST")) {
+    if (currentState != STATE_IDLE) return;
+    unsigned long sec = 3;
+    int colon = cmd.indexOf(':');
+    if (colon != -1) {
+      long p = cmd.substring(colon + 1).toInt();
+      if (p > 0) sec = (unsigned long)min(p, 60L);
+    }
+    beltTestLimitMs = sec * 1000UL;
+    stateStartMs = millis();
+    currentState = STATE_BELT_TEST;
+    startMotors();
+    emitAck("BELT_TEST", (int)sec);
+    sendStatus();
+    return;
+  }
+
+  if (cmd == "BELT_ON") {
+    if (currentState != STATE_IDLE) return;
+    beltTestLimitMs = 0;
+    currentState = STATE_BELT_TEST;
+    startMotors();
+    emitAck("BELT_ON", 1);
+    sendStatus();
+    return;
+  }
+
+  if (cmd == "BELT_OFF") {
+    if (currentState == STATE_BELT_TEST) {
+      stopMotors();
+      currentState = STATE_IDLE;
+    }
+    emitAck("BELT_OFF", 0);
+    sendStatus();
+    return;
+  }
+
+  if (cmd.startsWith("SET_SPEED:")) {
+    int sp = constrain(cmd.substring(10).toInt(), MIN_SPEED, 255);
+    beltSpeed = (uint8_t)sp;
+    if (beltsRunning) startMotors();
+    saveConfig();
+    emitAck("SET_SPEED", beltSpeed);
     sendStatus();
     return;
   }
@@ -177,11 +280,17 @@ void handleCommand(const String &cmd) {
   }
 }
 
-void openGateTimed(unsigned long sec, const String &trigger) {
+void startFeedingSequence(unsigned long sec, const String &trigger) {
+  if (currentState == STATE_SPINUP || currentState == STATE_DISPENSING) {
+    feedLimitMs = sec * 1000UL;
+    return;
+  }
+  closeGate();
   activeTrigger = trigger;
-  openStartMs = millis();
-  openLimitMs = sec * 1000UL;
-  openGate();
+  feedLimitMs = sec * 1000UL;
+  stateStartMs = millis();
+  currentState = STATE_SPINUP;
+  startMotors();
 
   char buf[120];
   snprintf(buf, sizeof(buf),
@@ -191,20 +300,71 @@ void openGateTimed(unsigned long sec, const String &trigger) {
   sendStatus();
 }
 
-void closeGateAndReport() {
-  bool wasOpen = gateOpen;
-  unsigned long elapsedSec = wasOpen ? ((millis() - openStartMs + 500) / 1000UL) : 0;
-  closeGate();
-  openLimitMs = 0;
-
-  if (wasOpen) {
-    char buf[120];
-    snprintf(buf, sizeof(buf),
-             "{\"evt\":\"FEED_COMPLETE\",\"trigger\":\"%s\",\"duration_sec\":%lu}",
-             activeTrigger.c_str(), elapsedSec);
-    emitJson(buf);
+void stopFeedingSequence() {
+  if (currentState == STATE_SPINUP || currentState == STATE_DISPENSING) {
+    closeGate();
+    currentState = STATE_CLEARING;
+    stateStartMs = millis();
+    sendStatus();
+  } else if (currentState == STATE_BELT_TEST) {
+    stopMotors();
+    currentState = STATE_IDLE;
+    sendStatus();
   }
-  sendStatus();
+}
+
+void updateStateMachine(unsigned long now) {
+  switch (currentState) {
+    case STATE_IDLE:
+      break;
+
+    case STATE_SPINUP:
+      if (now - stateStartMs >= BELT_SPINUP_MS) {
+        openGate();
+        feedBeginMs = now;
+        stateStartMs = now;
+        currentState = STATE_DISPENSING;
+        sendStatus();
+      }
+      break;
+
+    case STATE_DISPENSING:
+      if (feedLimitMs > 0 && (now - feedBeginMs >= feedLimitMs)) {
+        stopFeedingSequence();
+      } else if (now - feedBeginMs >= MAX_SAFETY_MS) {
+        stopFeedingSequence();
+      }
+      break;
+
+    case STATE_CLEARING:
+      if (now - stateStartMs >= BELT_CLEAR_MS) {
+        stopMotors();
+        currentState = STATE_IDLE;
+        unsigned long actualSec = (feedBeginMs > 0)
+            ? ((now - feedBeginMs - BELT_CLEAR_MS + 500) / 1000UL)
+            : 0;
+        if (actualSec == 0 && feedLimitMs > 0) actualSec = feedLimitMs / 1000UL;
+        feedBeginMs = 0;
+        feedLimitMs = 0;
+
+        char buf[120];
+        snprintf(buf, sizeof(buf),
+                 "{\"evt\":\"FEED_COMPLETE\",\"trigger\":\"%s\",\"duration_sec\":%lu}",
+                 activeTrigger.c_str(), actualSec);
+        emitJson(buf);
+        sendStatus();
+      }
+      break;
+
+    case STATE_BELT_TEST:
+      if (beltTestLimitMs > 0 && (now - stateStartMs >= beltTestLimitMs)) {
+        stopMotors();
+        currentState = STATE_IDLE;
+        beltTestLimitMs = 0;
+        sendStatus();
+      }
+      break;
+  }
 }
 
 void openGate() {
@@ -215,6 +375,26 @@ void openGate() {
 void closeGate() {
   gateServo.write(SERVO_CLOSED_ANGLE);
   gateOpen = false;
+}
+
+void startMotors() {
+  digitalWrite(IN1, HIGH);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH);
+  digitalWrite(IN4, LOW);
+  analogWrite(ENA, beltSpeed);
+  analogWrite(ENB, beltSpeed);
+  beltsRunning = true;
+}
+
+void stopMotors() {
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+  beltsRunning = false;
 }
 
 int dayOfWeekToInt(DayOfWeek d) {
@@ -270,7 +450,7 @@ bool parseSchedules(const String &payload) {
 }
 
 void checkRtcSchedules() {
-  if (!rtcSynced || scheduleCount == 0 || gateOpen) return;
+  if (!rtcSynced || scheduleCount == 0 || currentState != STATE_IDLE) return;
   RTCTime nowRtc;
   RTC.getTime(nowRtc);
   int wday = dayOfWeekToInt(nowRtc.getDayOfWeek());
@@ -282,24 +462,26 @@ void checkRtcSchedules() {
     if (schedules[i].active && (schedules[i].dayMask & (1 << wday)) &&
         schedules[i].hour == hr && schedules[i].minute == mn) {
       lastTriggerMinute = stamp;
-      openGateTimed(schedules[i].durationSec, "scheduled");
+      startFeedingSequence(schedules[i].durationSec, "scheduled");
       break;
     }
   }
 }
 
 void loadConfig() {
-  ServoConfig cfg;
+  Node2Config cfg;
   EEPROM.get(0, cfg);
   if (cfg.magic == EEPROM_MAGIC) {
+    beltSpeed = constrain(cfg.speed, MIN_SPEED, 255);
     scheduleCount = min((int)cfg.scheduleCount, MAX_SCHEDULES);
     for (uint8_t i = 0; i < scheduleCount; i++) schedules[i] = cfg.schedules[i];
   }
 }
 
 void saveConfig() {
-  ServoConfig cfg;
+  Node2Config cfg;
   cfg.magic = EEPROM_MAGIC;
+  cfg.speed = beltSpeed;
   cfg.scheduleCount = scheduleCount;
   for (uint8_t i = 0; i < MAX_SCHEDULES; i++) {
     cfg.schedules[i] = (i < scheduleCount) ? schedules[i] : FeedSchedule{0, 0, 0, 0, 0};
@@ -313,11 +495,19 @@ void emitJson(const char *json) {
 }
 
 void sendStatus() {
-  char buf[150];
+  const char *st = "IDLE";
+  if (currentState == STATE_SPINUP) st = "SPINUP";
+  else if (currentState == STATE_DISPENSING) st = "DISPENSING";
+  else if (currentState == STATE_CLEARING) st = "CLEARING";
+  else if (currentState == STATE_BELT_TEST) st = "BELT_TEST";
+
+  char buf[170];
   snprintf(buf, sizeof(buf),
-           "{\"evt\":\"STATUS\",\"state\":\"%s\",\"gate\":%s,\"rtc\":%s,\"scheds\":%u}",
-           gateOpen ? "DISPENSING" : "IDLE",
+           "{\"evt\":\"STATUS\",\"state\":\"%s\",\"gate\":%s,\"belts\":%s,\"speed\":%u,\"rtc\":%s,\"scheds\":%u}",
+           st,
            gateOpen ? "true" : "false",
+           beltsRunning ? "true" : "false",
+           beltSpeed,
            rtcSynced ? "true" : "false",
            scheduleCount);
   emitJson(buf);

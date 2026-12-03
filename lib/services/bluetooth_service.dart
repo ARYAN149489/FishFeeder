@@ -14,22 +14,22 @@ enum FeederRole {
   String get label {
     switch (this) {
       case FeederRole.conveyor1:
-        return 'Conveyor Belt 1';
-      case FeederRole.conveyor2:
-        return 'Conveyor Belt 2';
+        return 'Arduino 1 (Conveyor 1)';
       case FeederRole.gateServo:
-        return 'Hopper Gate Servo';
+        return 'Arduino 2 (Conveyor 2 + Gate)';
+      case FeederRole.conveyor2:
+        return 'Arduino 3 (Extra Belt)';
     }
   }
 
   String get shortLabel {
     switch (this) {
       case FeederRole.conveyor1:
-        return 'Belt 1';
-      case FeederRole.conveyor2:
-        return 'Belt 2';
+        return 'Ard 1';
       case FeederRole.gateServo:
-        return 'Gate';
+        return 'Ard 2';
+      case FeederRole.conveyor2:
+        return 'Ard 3';
     }
   }
 
@@ -874,42 +874,17 @@ class AquaBluetoothService extends ChangeNotifier {
     return broadcastCommand(BluetoothProtocol.encodeGateClose());
   }
 
-  Future<bool> runBeltTest({int durationSeconds = 3}) async {
-    final cmd = BluetoothProtocol.encodeBeltTest(durationSeconds);
-    final futures = <Future<bool>>[];
-    if (_nodes[FeederRole.conveyor1]!.isConnected) {
-      futures.add(sendToNode(FeederRole.conveyor1, cmd));
-    }
-    if (_nodes[FeederRole.conveyor2]!.isConnected) {
-      futures.add(sendToNode(FeederRole.conveyor2, cmd));
-    }
-    if (futures.isEmpty) {
-      return broadcastCommand(cmd);
-    }
-    final res = await Future.wait(futures);
-    return res.any((ok) => ok);
-  }
+  Future<bool> runBeltTest({int durationSeconds = 3}) =>
+      broadcastCommand(BluetoothProtocol.encodeBeltTest(durationSeconds));
 
-  Future<bool> stopBelt() async {
-    final cmd = BluetoothProtocol.encodeBeltOff();
-    return _stopConveyorNodes(cmd);
-  }
+  Future<bool> stopBelt() =>
+      broadcastCommand(BluetoothProtocol.encodeBeltOff());
 
   Future<bool> setBeltSpeed(int speed) async {
     final clamped = speed.clamp(60, 255);
     _globalBeltSpeed = clamped;
     notifyListeners();
-    final cmd = BluetoothProtocol.encodeSetSpeed(clamped);
-    final futures = <Future<bool>>[];
-    if (_nodes[FeederRole.conveyor1]!.isConnected) {
-      futures.add(sendToNode(FeederRole.conveyor1, cmd));
-    }
-    if (_nodes[FeederRole.conveyor2]!.isConnected) {
-      futures.add(sendToNode(FeederRole.conveyor2, cmd));
-    }
-    if (futures.isEmpty) return broadcastCommand(cmd);
-    final res = await Future.wait(futures);
-    return res.any((ok) => ok);
+    return broadcastCommand(BluetoothProtocol.encodeSetSpeed(clamped));
   }
 
   Future<bool> syncTimeAndSchedulesToNode(FeederRole role) async {
