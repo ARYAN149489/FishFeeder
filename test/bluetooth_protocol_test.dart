@@ -27,7 +27,7 @@ void main() {
       expect(BluetoothProtocol.encodeBeltTest(5), 'BELT_TEST:5');
       expect(BluetoothProtocol.encodeBeltTest(999), 'BELT_TEST:60');
 
-      expect(BluetoothProtocol.encodeSetSpeed(20), 'SET_SPEED:80');
+      expect(BluetoothProtocol.encodeSetSpeed(20), 'SET_SPEED:60');
       expect(BluetoothProtocol.encodeSetSpeed(220), 'SET_SPEED:220');
       expect(BluetoothProtocol.encodeSetSpeed(300), 'SET_SPEED:255');
     });

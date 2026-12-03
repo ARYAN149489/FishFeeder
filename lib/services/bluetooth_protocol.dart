@@ -109,7 +109,7 @@ class BluetoothProtocol {
   static String encodeBeltTest(int durationSeconds) =>
       'BELT_TEST:${durationSeconds.clamp(1, 60)}';
   static String encodeSetSpeed(int pwmSpeed) =>
-      'SET_SPEED:${pwmSpeed.clamp(80, 255)}';
+      'SET_SPEED:${pwmSpeed.clamp(60, 255)}';
   static String encodeStatusRequest() => 'STATUS';
   static String encodePing() => 'PING';
 

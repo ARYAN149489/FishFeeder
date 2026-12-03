@@ -373,7 +373,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       const SizedBox(width: 5),
                       Text(
                         connected
-                            ? 'HC-05'
+                            ? '${_bt.connectedCount} HC-05'
                             : (connecting ? 'LINK...' : 'CONNECT'),
                         style: TextStyle(
                           fontSize: 11,
