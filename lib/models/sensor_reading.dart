@@ -6,9 +6,9 @@ class SensorReading {
   final double ph;
   final double turbidity;
   final double tds;
-  final double feedWeight;
-  final int batteryPercent;
-  final bool solarCharging;
+  final double? feedWeight; // Optional Phase 2 sensor
+  final int? batteryPercent; // Optional Phase 2 sensor
+  final bool? solarCharging; // Optional Phase 2 sensor
   final DateTime timestamp;
 
   const SensorReading({
@@ -17,9 +17,9 @@ class SensorReading {
     required this.ph,
     required this.turbidity,
     required this.tds,
-    required this.feedWeight,
-    required this.batteryPercent,
-    required this.solarCharging,
+    this.feedWeight,
+    this.batteryPercent,
+    this.solarCharging,
     required this.timestamp,
   });
 
@@ -31,24 +31,27 @@ class SensorReading {
       ph: (data['ph'] ?? 0).toDouble(),
       turbidity: (data['turbidity'] ?? 0).toDouble(),
       tds: (data['tds'] ?? 0).toDouble(),
-      feedWeight: (data['feed_weight'] ?? 0).toDouble(),
-      batteryPercent: (data['battery_percent'] ?? 0).toInt(),
-      solarCharging: data['solar_charging'] ?? false,
+      feedWeight: data['feed_weight'] != null ? (data['feed_weight'] as num).toDouble() : null,
+      batteryPercent: data['battery_percent'] != null ? (data['battery_percent'] as num).toInt() : null,
+      solarCharging: data['solar_charging'],
       timestamp: _parseTimestamp(data['timestamp']),
     );
   }
 
   Map<String, dynamic> toMap() {
-    return {
+    final map = <String, dynamic>{
       'temperature': temperature,
       'ph': ph,
       'turbidity': turbidity,
       'tds': tds,
-      'feed_weight': feedWeight,
-      'battery_percent': batteryPercent,
-      'solar_charging': solarCharging,
       'timestamp': FieldValue.serverTimestamp(),
     };
+    
+    if (feedWeight != null) map['feed_weight'] = feedWeight;
+    if (batteryPercent != null) map['battery_percent'] = batteryPercent;
+    if (solarCharging != null) map['solar_charging'] = solarCharging;
+    
+    return map;
   }
 
   /// Parse timestamp from either Firestore Timestamp or ISO string (REST API)

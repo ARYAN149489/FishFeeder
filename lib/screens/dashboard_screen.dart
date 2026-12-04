@@ -4,6 +4,7 @@ import '../services/bluetooth_service.dart';
 import '../services/firestore_service.dart';
 import '../theme/app_theme.dart';
 import 'bluetooth_screen.dart';
+import 'sensors_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key, this.onOpenHardware});
@@ -123,9 +124,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
           content: Text('Failed to seed data: $e'),
           backgroundColor: AppTheme.errorRed,
           behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
         ),
       );
     } finally {
@@ -277,7 +275,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       color: Colors.white, fontWeight: FontWeight.w600),
                 ),
                 subtitle: const Text(
-                  'Adds sample sensor readings, 3 schedules, and 20 history events with chart data',
+                  'Adds sample sensor readings, 3 schedules, and 20 history events',
                   style: TextStyle(color: Colors.white38, fontSize: 12),
                 ),
                 onTap: () {
@@ -303,7 +301,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       color: AppTheme.errorRed, fontWeight: FontWeight.w600),
                 ),
                 subtitle: const Text(
-                  'Wipes test sensor readings, schedules, history, and commands for clean hardware testing',
+                  'Wipes all sensor readings, schedules, history & commands',
                   style: TextStyle(color: Colors.white38, fontSize: 12),
                 ),
                 onTap: () {
@@ -414,7 +412,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.error_outline,
+                    const Icon(Icons.error_outline,
                         size: 48, color: AppTheme.errorRed),
                     const SizedBox(height: 12),
                     const Text(
@@ -456,28 +454,70 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 _buildFeedingControls(),
                 const SizedBox(height: 24),
 
-                // Water Quality & Power Telemetry (Phase 2 sensors)
-                const Text(
-                  'Pond Telemetry (Sensors)',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                    letterSpacing: 0.3,
-                  ),
-                ),
+                // Water Quality Sensors Section Header
+                _buildSensorSectionHeader(reading),
                 const SizedBox(height: 10),
 
                 // If no reading in database, show demo callout
                 if (reading == null) _buildEmptyStateBanner(),
 
-                // Sensor reading cards grid
+                // Sensor reading cards — 4 real sensors in a 2×2 grid
                 _buildSensorGrid(reading),
               ],
             ),
           );
         },
       ),
+    );
+  }
+
+  Widget _buildSensorSectionHeader(SensorReading? reading) {
+    return Row(
+      children: [
+        const Text(
+          'Pond Water Quality',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            color: Colors.white,
+            letterSpacing: 0.3,
+          ),
+        ),
+        const Spacer(),
+        // "View History" button navigates to dedicated sensor screen
+        GestureDetector(
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const SensorsScreen()),
+          ),
+          child: Container(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: AppTheme.accentCyan.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                  color: AppTheme.accentCyan.withValues(alpha: 0.3)),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'History & Charts',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.accentCyan,
+                  ),
+                ),
+                SizedBox(width: 4),
+                Icon(Icons.arrow_forward_ios_rounded,
+                    size: 10, color: AppTheme.accentCyan),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -511,12 +551,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   color: AppTheme.accentCyan.withValues(alpha: 0.2),
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: const Icon(Icons.science,
+                child: const Icon(Icons.sensors,
                     color: AppTheme.accentCyan, size: 18),
               ),
               const SizedBox(width: 10),
               const Text(
-                'Empty Database / No Live Data',
+                'No Live Sensor Data',
                 style: TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.w700,
@@ -527,8 +567,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           const SizedBox(height: 8),
           const Text(
-            'Load sample sensor values, feeding schedules, and history chart to preview the complete app. You can clear it anytime.',
-            style: TextStyle(color: Colors.white60, fontSize: 12, height: 1.3),
+            'Connect HC-05 on Arduino 1 to stream live pH, TDS, turbidity, and temperature readings. Or load sample data to preview the UI.',
+            style: TextStyle(color: Colors.white60, fontSize: 12, height: 1.4),
           ),
           const SizedBox(height: 12),
           Row(
@@ -601,7 +641,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   boxShadow: reading != null
                       ? [
                           BoxShadow(
-                            color: AppTheme.successGreen.withValues(alpha: 0.6),
+                            color:
+                                AppTheme.successGreen.withValues(alpha: 0.6),
                             blurRadius: 6,
                             spreadRadius: 1,
                           ),
@@ -626,48 +667,34 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ),
         const SizedBox(width: 8),
 
-        // Solar / Battery badge
-        if (reading != null)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: reading.solarCharging
-                  ? AppTheme.warningAmber.withValues(alpha: 0.15)
-                  : Colors.white.withValues(alpha: 0.05),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: reading.solarCharging
-                    ? AppTheme.warningAmber.withValues(alpha: 0.4)
-                    : Colors.white.withValues(alpha: 0.12),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  reading.solarCharging
-                      ? Icons.solar_power
-                      : Icons.battery_charging_full,
-                  size: 14,
-                  color: reading.solarCharging
-                      ? AppTheme.warningAmber
-                      : Colors.white54,
-                ),
-                const SizedBox(width: 5),
-                Text(
-                  reading.solarCharging ? 'SOLAR ACTIVE' : 'BATTERY ONLY',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    color: reading.solarCharging
-                        ? AppTheme.warningAmber
-                        : Colors.white60,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-              ],
+        // Sensor source badge
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: AppTheme.primaryTeal.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: AppTheme.primaryTeal.withValues(alpha: 0.3),
             ),
           ),
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.sensors, size: 13, color: AppTheme.accentCyan),
+              SizedBox(width: 5),
+              Text(
+                'ARDUINO 1',
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.accentCyan,
+                  letterSpacing: 0.5,
+                ),
+              ),
+            ],
+          ),
+        ),
+
         const Spacer(),
         if (reading != null)
           Text(
@@ -679,6 +706,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildSensorGrid(SensorReading? reading) {
+    // Determine pH status
+    String? phStatus;
+    if (reading != null) {
+      if (reading.ph >= 6.8 && reading.ph <= 8.0) {
+        phStatus = 'Optimal';
+      } else if (reading.ph < 6.0 || reading.ph > 9.0) {
+        phStatus = 'Danger';
+      } else {
+        phStatus = 'Check';
+      }
+    }
+
+    // Determine turbidity status
+    String? turbStatus;
+    if (reading != null) {
+      if (reading.turbidity < 25) {
+        turbStatus = 'Clear';
+      } else if (reading.turbidity < 100) {
+        turbStatus = 'Murky';
+      } else {
+        turbStatus = 'Cloudy';
+      }
+    }
+
     final items = [
       _SensorCardData(
         icon: Icons.thermostat_rounded,
@@ -691,6 +742,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ? 'Optimal'
                 : 'Check')
             : null,
+        range: '24–29 °C',
       ),
       _SensorCardData(
         icon: Icons.science_rounded,
@@ -698,49 +750,29 @@ class _DashboardScreenState extends State<DashboardScreen> {
         value: reading != null ? reading.ph.toStringAsFixed(1) : '--',
         unit: 'pH',
         color: const Color(0xFF66BB6A),
-        status: reading != null
-            ? (reading.ph >= 6.8 && reading.ph <= 8.0 ? 'Optimal' : 'Check')
-            : null,
+        status: phStatus,
+        range: '6.8–8.0',
       ),
       _SensorCardData(
         icon: Icons.water_rounded,
         label: 'Turbidity',
-        value: reading != null ? reading.turbidity.toStringAsFixed(1) : '--',
+        value:
+            reading != null ? reading.turbidity.toStringAsFixed(1) : '--',
         unit: 'NTU',
         color: const Color(0xFF42A5F5),
-        status: reading != null
-            ? (reading.turbidity < 25 ? 'Clear' : 'Murky')
-            : null,
+        status: turbStatus,
+        range: '< 25 NTU',
       ),
       _SensorCardData(
         icon: Icons.opacity_rounded,
-        label: 'TDS Level',
+        label: 'TDS',
         value: reading != null ? reading.tds.toStringAsFixed(0) : '--',
         unit: 'ppm',
         color: const Color(0xFFAB47BC),
         status: reading != null
             ? (reading.tds < 500 ? 'Good' : 'High')
             : null,
-      ),
-      _SensorCardData(
-        icon: Icons.scale_rounded,
-        label: 'Feed Weight',
-        value: reading != null ? reading.feedWeight.toStringAsFixed(0) : '--',
-        unit: 'g',
-        color: const Color(0xFFFFCA28),
-        status: reading != null
-            ? (reading.feedWeight > 500 ? 'Ample' : 'Low Feed')
-            : null,
-      ),
-      _SensorCardData(
-        icon: Icons.battery_charging_full_rounded,
-        label: 'Battery',
-        value: reading != null ? '${reading.batteryPercent}' : '--',
-        unit: '%',
-        color: _getBatteryColor(reading?.batteryPercent),
-        status: reading != null
-            ? (reading.batteryPercent > 20 ? 'Healthy' : 'Low')
-            : null,
+        range: '< 500 ppm',
       ),
     ];
 
@@ -751,7 +783,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         crossAxisCount: 2,
         mainAxisSpacing: 12,
         crossAxisSpacing: 12,
-        childAspectRatio: 1.26, // Expanded vertical ratio to completely eliminate overflow
+        childAspectRatio: 1.15,
       ),
       itemCount: items.length,
       itemBuilder: (context, index) => _buildSensorCard(items[index]),
@@ -759,118 +791,151 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildSensorCard(_SensorCardData data) {
-    return Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            AppTheme.cardDark,
-            Color.lerp(AppTheme.cardDark, data.color, 0.12)!,
+    final statusOk = data.status == 'Optimal' ||
+        data.status == 'Clear' ||
+        data.status == 'Good';
+    final statusBad = data.status == 'Danger' ||
+        data.status == 'Cloudy' ||
+        data.status == 'High';
+    final statusColor = statusOk
+        ? AppTheme.successGreen
+        : (statusBad ? AppTheme.errorRed : AppTheme.warningAmber);
+
+    return GestureDetector(
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const SensorsScreen()),
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              AppTheme.cardDark,
+              Color.lerp(AppTheme.cardDark, data.color, 0.1)!,
+            ],
+          ),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: data.color.withValues(alpha: 0.28),
+            width: 1.2,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: data.color.withValues(alpha: 0.08),
+              blurRadius: 10,
+              offset: const Offset(0, 4),
+            ),
           ],
         ),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: data.color.withValues(alpha: 0.28),
-          width: 1.2,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: data.color.withValues(alpha: 0.08),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          // Top row: Icon + Unit badge
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(7),
-                decoration: BoxDecoration(
-                  color: data.color.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(10),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            // Icon + unit badge
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: data.color.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(data.icon, size: 18, color: data.color),
                 ),
-                child: Icon(data.icon, size: 18, color: data.color),
-              ),
-              const Spacer(),
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                decoration: BoxDecoration(
-                  color: data.color.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
-                    color: data.color.withValues(alpha: 0.3),
-                    width: 1,
+                const Spacer(),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                  decoration: BoxDecoration(
+                    color: data.color.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: data.color.withValues(alpha: 0.3),
+                      width: 1,
+                    ),
+                  ),
+                  child: Text(
+                    data.unit,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: data.color,
+                    ),
                   ),
                 ),
-                child: Text(
-                  data.unit,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    color: data.color,
-                  ),
-                ),
-              ),
-            ],
-          ),
+              ],
+            ),
 
-          // Middle & Bottom: Value + Label with safety scaling
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  data.value,
-                  style: const TextStyle(
-                    fontSize: 26,
-                    fontWeight: FontWeight.w800,
-                    color: Colors.white,
-                    height: 1.1,
+            // Value + label + status
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    data.value,
+                    style: const TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                      height: 1.1,
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 3),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      data.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: Colors.white70,
-                        fontWeight: FontWeight.w500,
+                const SizedBox(height: 2),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        data.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.white54,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
-                  ),
-                  if (data.status != null) ...[
-                    const SizedBox(width: 4),
-                    Text(
-                      data.status!,
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                        color: data.color.withValues(alpha: 0.9),
+                    if (data.status != null) ...[
+                      const SizedBox(width: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: statusColor.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          data.status!,
+                          style: TextStyle(
+                            fontSize: 9,
+                            fontWeight: FontWeight.w700,
+                            color: statusColor,
+                            letterSpacing: 0.3,
+                          ),
+                        ),
                       ),
-                    ),
+                    ],
                   ],
-                ],
-              ),
-            ],
-          ),
-        ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  data.range,
+                  style: const TextStyle(
+                    fontSize: 10,
+                    color: Colors.white24,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1095,9 +1160,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       label: Text(label),
       selected: isSelected,
       onSelected: (selected) {
-        if (selected) {
-          setState(() => _selectedManualDuration = seconds);
-        }
+        if (selected) setState(() => _selectedManualDuration = seconds);
       },
       selectedColor: AppTheme.accentCyan.withValues(alpha: 0.25),
       labelStyle: TextStyle(
@@ -1162,13 +1225,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Color _getBatteryColor(int? percent) {
-    if (percent == null) return Colors.white38;
-    if (percent > 60) return AppTheme.successGreen;
-    if (percent > 25) return AppTheme.warningAmber;
-    return AppTheme.errorRed;
-  }
-
   String _formatTimestamp(DateTime dt) {
     final now = DateTime.now();
     final diff = now.difference(dt);
@@ -1186,6 +1242,7 @@ class _SensorCardData {
   final String unit;
   final Color color;
   final String? status;
+  final String range;
 
   const _SensorCardData({
     required this.icon,
@@ -1194,5 +1251,6 @@ class _SensorCardData {
     required this.unit,
     required this.color,
     this.status,
+    required this.range,
   });
 }

@@ -8,6 +8,12 @@
  *   ENB -> Pin 6 (PWM) | IN3 -> Pin 4 | IN4 -> Pin 7
  *   HC-05 -> Serial1 (Pin 0 RX1, Pin 1 TX1 @ 9600 baud)
  *
+ * Phase 2 Sensors (Arduino 1 - Conveyor Belt 1 with Sensors):
+ *   pH Sensor -> Pin A0
+ *   TDS Sensor -> Pin A1
+ *   Turbidity Sensor -> Pin A2
+ *   Temperature Sensor (DS18B20) -> Pin D9 (Note: PWM pin shared, motor uses D10 instead)
+ *
  * Supports BOTH:
  *   1. AquaFeed Android App protocol (START_FEED, START_FEED:<sec>, STOP_FEED,
  *      BELT_TEST:<sec>, BELT_ON, BELT_OFF, SET_SPEED:<60-255>, SYNC_TIME, SYNC_SCHEDULES)
@@ -16,6 +22,8 @@
 
 #include <RTC.h>
 #include <EEPROM.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
 
 // ─── PINS (MATCHING YOUR WORKING CONVEYOR CIRCUIT) ────────────
 const int ENA = 5;
@@ -25,6 +33,18 @@ const int IN2 = 3;
 const int ENB = 6;
 const int IN3 = 4;
 const int IN4 = 7;
+
+// ─── SENSOR PINS ───────────────────────────────────────────────
+#define PH_SENSOR_PIN        A0
+#define TDS_SENSOR_PIN       A1
+#define TURBIDITY_SENSOR_PIN A2
+#define TEMP_SENSOR_PIN      9   // DS18B20 digital temperature sensor
+
+// Enable sensors on Arduino 1 only (set to 0 for Arduino 2/3 without sensors)
+#define ENABLE_SENSORS       1
+
+// Sensor reading interval
+#define SENSOR_READ_INTERVAL 10000  // Send sensor data every 10 seconds
 
 // Flip to true if a motor spins backward on this conveyor
 #define INVERT_MOTOR_A   false
@@ -68,6 +88,13 @@ int lastTriggerMinute = -1;
 String btBuffer = "";
 String usbBuffer = "";
 unsigned long lastHeartbeatMs = 0;
+unsigned long lastSensorReadMs = 0;
+
+// ─── SENSOR OBJECTS ───────────────────────────────────────────
+#if ENABLE_SENSORS
+OneWire oneWire(TEMP_SENSOR_PIN);
+DallasTemperature tempSensor(&oneWire);
+#endif
 
 const Month RTC_MONTHS[12] = {
   Month::JANUARY, Month::FEBRUARY, Month::MARCH, Month::APRIL,
@@ -96,8 +123,15 @@ void setup() {
   RTC.begin();
   loadConfig();
 
+#if ENABLE_SENSORS
+  // Initialize temperature sensor
+  tempSensor.begin();
+  Serial.println(F("AquaFeed Conveyor Node Ready (WITH SENSORS)."));
+  emitJson("{\"evt\":\"READY\",\"node\":\"conveyor_sensors\"}");
+#else
   Serial.println(F("AquaFeed Conveyor Node Ready."));
   emitJson("{\"evt\":\"READY\",\"node\":\"conveyor\"}");
+#endif
 }
 
 void loop() {
@@ -120,6 +154,14 @@ void loop() {
     lastHeartbeatMs = now;
     sendStatus();
   }
+
+#if ENABLE_SENSORS
+  // Read and send sensor data periodically
+  if (now - lastSensorReadMs >= SENSOR_READ_INTERVAL) {
+    lastSensorReadMs = now;
+    readAndSendSensorData();
+  }
+#endif
 }
 
 void pollStream(Stream &port, String &buf) {
@@ -390,3 +432,98 @@ void emitAck(const char *cmd, int val) {
   snprintf(buf, sizeof(buf), "{\"evt\":\"ACK\",\"cmd\":\"%s\",\"val\":%d}", cmd, val);
   emitJson(buf);
 }
+
+#if ENABLE_SENSORS
+// ─── SENSOR READING & CALIBRATION ────────────────────────────
+
+float readTemperature() {
+  tempSensor.requestTemperatures();
+  float temp = tempSensor.getTempCByIndex(0);
+  if (temp == DEVICE_DISCONNECTED_C || temp < -50 || temp > 100) {
+    return 25.0; // Fallback to 25°C if sensor error
+  }
+  return temp;
+}
+
+float readPH() {
+  // Read analog value from pH sensor (typically outputs 0-14 pH as voltage)
+  int rawValue = analogRead(PH_SENSOR_PIN);
+  
+  // Most pH sensors output 0-5V mapped to pH 0-14
+  // Arduino ADC: 0-1023 for 0-5V (Uno R4: 0-3.3V on some pins, check datasheet)
+  // Assuming 5V reference for pH module
+  float voltage = rawValue * (5.0 / 1023.0);
+  
+  // Typical pH sensor: 2.5V = pH 7 (neutral)
+  // Linear approximation: pH = 7 - ((voltage - 2.5) / 0.18)
+  // Adjust calibration values based on your specific pH sensor module
+  float ph = 7.0 - ((voltage - 2.5) / 0.18);
+  
+  // Clamp to valid pH range
+  if (ph < 0) ph = 0;
+  if (ph > 14) ph = 14;
+  
+  return ph;
+}
+
+float readTDS() {
+  // Read analog value from TDS sensor (Total Dissolved Solids in ppm)
+  int rawValue = analogRead(TDS_SENSOR_PIN);
+  float voltage = rawValue * (5.0 / 1023.0);
+  
+  // TDS sensor typical formula (adjust based on your sensor datasheet)
+  // Most TDS sensors: TDS (ppm) = (133.42 * voltage^3 - 255.86 * voltage^2 + 857.39 * voltage) * 0.5
+  // Simplified linear approximation for common sensors:
+  float tds = voltage * 500.0; // 0-5V maps roughly to 0-2500 ppm
+  
+  if (tds < 0) tds = 0;
+  if (tds > 5000) tds = 5000; // Cap at reasonable max
+  
+  return tds;
+}
+
+float readTurbidity() {
+  // Read analog value from turbidity sensor (measures water clarity in NTU)
+  int rawValue = analogRead(TURBIDITY_SENSOR_PIN);
+  float voltage = rawValue * (5.0 / 1023.0);
+  
+  // Turbidity sensors typically output HIGHER voltage for CLEARER water
+  // Inverse relationship: Lower voltage = more turbid (cloudy)
+  // Typical mapping: 4.5V = 0 NTU (clear), 2.5V = 500 NTU (very cloudy)
+  // Formula varies by sensor model - adjust based on calibration
+  float turbidity = (5.0 - voltage) * 250.0; // Simple linear approximation
+  
+  if (turbidity < 0) turbidity = 0;
+  if (turbidity > 1000) turbidity = 1000; // Cap at max
+  
+  return turbidity;
+}
+
+void readAndSendSensorData() {
+  // Read all sensor values
+  float temperature = readTemperature();
+  float ph = readPH();
+  float tds = readTDS();
+  float turbidity = readTurbidity();
+  
+  // Build JSON packet (compatible with existing SENSOR_DATA format)
+  char buf[256];
+  snprintf(buf, sizeof(buf),
+           "{\"evt\":\"SENSOR_DATA\",\"temp\":%.1f,\"ph\":%.1f,\"tds\":%.0f,\"turb\":%.1f}",
+           temperature, ph, tds, turbidity);
+  
+  emitJson(buf);
+  
+  // Also log to USB for debugging
+  Serial.print(F("[SENSORS] Temp: "));
+  Serial.print(temperature, 1);
+  Serial.print(F("°C | pH: "));
+  Serial.print(ph, 1);
+  Serial.print(F(" | TDS: "));
+  Serial.print(tds, 0);
+  Serial.print(F(" ppm | Turbidity: "));
+  Serial.print(turbidity, 1);
+  Serial.println(F(" NTU"));
+}
+
+#endif

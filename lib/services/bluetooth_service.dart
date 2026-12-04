@@ -1039,9 +1039,6 @@ class AquaBluetoothService extends ChangeNotifier {
       final ph = (p['ph'] as num?)?.toDouble() ?? 0.0;
       final tds = (p['tds'] as num?)?.toDouble() ?? 0.0;
       final turb = (p['turb'] as num?)?.toDouble() ?? 0.0;
-      final weight = (p['weight'] as num?)?.toDouble() ?? 0.0;
-      final batt = (p['batt'] as num?)?.toInt() ?? 0;
-      final solar = p['solar'] == true;
 
       unawaited(
         _firestore
@@ -1050,9 +1047,6 @@ class AquaBluetoothService extends ChangeNotifier {
               ph: ph,
               turbidity: turb,
               tds: tds,
-              feedWeight: weight,
-              batteryPercent: batt,
-              solarCharging: solar,
             )
             .catchError((Object e) {
           debugPrint('Sensor Firestore upload error: $e');

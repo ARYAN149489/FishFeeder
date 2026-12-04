@@ -56,26 +56,42 @@ class FirestoreService {
     });
   }
 
+  /// Stream recent sensor history for charts (last 50 readings)
+  Stream<List<SensorReading>> streamSensorHistory({int limit = 50}) {
+    return _db
+        .collection('$_devicePath/sensor_readings')
+        .orderBy('timestamp', descending: true)
+        .limit(limit)
+        .snapshots()
+        .map((snapshot) => snapshot.docs
+            .map((doc) => SensorReading.fromFirestore(doc))
+            .toList());
+  }
+
   /// Upload a sensor reading received from Arduino over Bluetooth HC-05
   Future<void> saveSensorReading({
     required double temperature,
     required double ph,
     required double turbidity,
     required double tds,
-    required double feedWeight,
-    required int batteryPercent,
-    required bool solarCharging,
+    double? feedWeight,
+    int? batteryPercent,
+    bool? solarCharging,
   }) async {
-    await _db.collection('$_devicePath/sensor_readings').add({
+    final data = <String, dynamic>{
       'temperature': temperature,
       'ph': ph,
       'turbidity': turbidity,
       'tds': tds,
-      'feed_weight': feedWeight,
-      'battery_percent': batteryPercent,
-      'solar_charging': solarCharging,
       'timestamp': FieldValue.serverTimestamp(),
-    });
+    };
+    
+    // Add optional Phase 2 fields only if provided
+    if (feedWeight != null) data['feed_weight'] = feedWeight;
+    if (batteryPercent != null) data['battery_percent'] = batteryPercent;
+    if (solarCharging != null) data['solar_charging'] = solarCharging;
+
+    await _db.collection('$_devicePath/sensor_readings').add(data);
   }
 
   // ──────────────────────────────────────────────
