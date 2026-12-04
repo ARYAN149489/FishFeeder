@@ -394,8 +394,8 @@ class _ScheduleScreenState extends State<ScheduleScreen> {
                     Expanded(
                       child: Text(
                         connected
-                            ? 'HC-05 connected — changes auto-sync to Arduino (${_bt.arduinoScheduleCount} active on MCU)'
-                            : 'Connect HC-05 to sync schedules to Arduino clock',
+                            ? 'HC-05 connected — app triggers active schedules automatically (${_bt.arduinoScheduleCount} active)'
+                            : 'Connect HC-05 to run scheduled feeds on your Arduinos',
                         style: const TextStyle(
                             color: Colors.white70, fontSize: 12),
                       ),

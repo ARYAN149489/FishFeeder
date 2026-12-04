@@ -2,14 +2,15 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_classic_bluetooth/flutter_classic_bluetooth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/feeding_schedule.dart';
 import 'bluetooth_protocol.dart';
 import 'firestore_service.dart';
 
 /// Role assigned to each HC-05 Bluetooth module in a multi-Arduino setup.
 enum FeederRole {
   conveyor1,
-  conveyor2,
-  gateServo;
+  gateServo,
+  conveyor2;
 
   String get label {
     switch (this) {
@@ -81,7 +82,7 @@ class BtNodeState {
   HardwareFeederState hardwareState = HardwareFeederState.idle;
   bool gateOpen = false;
   bool beltsRunning = false;
-  int beltSpeed = 90;
+  int beltSpeed = 180;
   bool rtcSynced = false;
   int arduinoScheduleCount = 0;
 
@@ -94,7 +95,8 @@ class BtNodeState {
 }
 
 /// Singleton controller managing up to 3 simultaneous Classic Bluetooth (SPP)
-/// connections (Conveyor 1, Conveyor 2, Gate Servo) and bridging events to Firestore.
+/// connections (`'1'`/`'0'`/`'2'`/`'3'` compatible with the hardware team's
+/// Arduino sketches) and bridging events/schedules to Firebase Firestore.
 class AquaBluetoothService extends ChangeNotifier {
   AquaBluetoothService._internal();
   static final AquaBluetoothService instance = AquaBluetoothService._internal();
@@ -112,8 +114,11 @@ class AquaBluetoothService extends ChangeNotifier {
   StreamSubscription<BtcDevice>? _discoverySub;
   StreamSubscription<bool>? _discoveryStateSub;
   StreamSubscription<BtcAdapterState>? _adapterStateSub;
+  StreamSubscription<List<FeedingSchedule>>? _scheduleSub;
   Timer? _coordinatedFeedTimer;
   Timer? _beltClearTimer;
+  Timer? _beltTestTimer;
+  Timer? _scheduleCheckTimer;
 
   BtcAdapterState _adapterState = BtcAdapterState.unknown;
   bool _autoReconnect = true;
@@ -121,9 +126,13 @@ class AquaBluetoothService extends ChangeNotifier {
   String? _lastError;
   DateTime? _lastSyncTime;
   String? _activeCommandId;
+  DateTime? _feedStartedAt;
   bool _initialized = false;
-  bool _isCoordinatedFeeding = false;
-  int _globalBeltSpeed = 90; // Matches working PWM 90 default
+  HardwareFeederState _coordinatedState = HardwareFeederState.idle;
+  int _globalBeltSpeed = 180;
+
+  List<FeedingSchedule> _cachedSchedules = [];
+  String? _lastTriggeredScheduleKey;
 
   List<BtcDevice> _pairedDevices = [];
   final Map<String, BtcDevice> _discoveredMap = {};
@@ -170,13 +179,11 @@ class AquaBluetoothService extends ChangeNotifier {
       .firstOrNull;
 
   HardwareFeederState get hardwareState {
-    if (_isCoordinatedFeeding) return HardwareFeederState.dispensing;
-    for (final n in _nodes.values) {
-      if (n.isConnected && n.hardwareState.isActiveFeeding) {
-        return n.hardwareState;
-      }
+    if (!isConnected) return HardwareFeederState.unknown;
+    if (_coordinatedState != HardwareFeederState.idle) {
+      return _coordinatedState;
     }
-    return isConnected ? HardwareFeederState.idle : HardwareFeederState.unknown;
+    return HardwareFeederState.idle;
   }
 
   bool get gateOpen =>
@@ -185,14 +192,13 @@ class AquaBluetoothService extends ChangeNotifier {
 
   bool get beltsRunning =>
       _nodes[FeederRole.conveyor1]!.beltsRunning ||
+      _nodes[FeederRole.gateServo]!.beltsRunning ||
       _nodes[FeederRole.conveyor2]!.beltsRunning;
 
   int get beltSpeed => _globalBeltSpeed;
-  bool get rtcSynced =>
-      _nodes.values.any((n) => n.isConnected && n.rtcSynced);
-  int get arduinoScheduleCount => _nodes.values
-      .where((n) => n.isConnected)
-      .fold<int>(0, (maxVal, n) => n.arduinoScheduleCount > maxVal ? n.arduinoScheduleCount : maxVal);
+  bool get rtcSynced => isConnected;
+  int get arduinoScheduleCount =>
+      _cachedSchedules.where((s) => s.active).length;
 
   List<BtcDevice> get pairedDevices => List.unmodifiable(_pairedDevices);
   List<BtcDevice> get discoveredDevices {
@@ -216,7 +222,6 @@ class AquaBluetoothService extends ChangeNotifier {
         name.contains('AQUAFEED');
   }
 
-  /// Returns which role (if any) currently owns [address].
   FeederRole? roleAssignedTo(String address) {
     for (final node in _nodes.values) {
       if (node.connectedAddress == address || node.savedAddress == address) {
@@ -243,6 +248,9 @@ class AquaBluetoothService extends ChangeNotifier {
     } catch (e) {
       debugPrint('AquaBluetoothService prefs load failed: $e');
     }
+
+    // Listen to Firestore schedules & run app-side schedule timer
+    _startScheduleWatcher();
 
     if (kIsWeb) return;
 
@@ -299,6 +307,59 @@ class AquaBluetoothService extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _startScheduleWatcher() {
+    try {
+      _scheduleSub = _firestore.streamSchedules().listen(
+        (schedules) {
+          _cachedSchedules = schedules;
+          notifyListeners();
+        },
+        onError: (Object e) {
+          debugPrint('Schedule stream note: $e');
+        },
+      );
+    } catch (e) {
+      debugPrint('Schedule watcher init note: $e');
+    }
+
+    _scheduleCheckTimer?.cancel();
+    _scheduleCheckTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => _checkAppSchedules(),
+    );
+  }
+
+  void _checkAppSchedules() {
+    if (!isConnected || _coordinatedState.isActiveFeeding) return;
+    if (_cachedSchedules.isEmpty) return;
+
+    final now = DateTime.now();
+    final dayAbbr = BluetoothProtocol.dayAbbreviations[now.weekday % 7];
+    final timeStr =
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    final triggerKey = '${dayAbbr}_$timeStr';
+
+    if (triggerKey == _lastTriggeredScheduleKey) return;
+
+    for (final s in _cachedSchedules) {
+      if (s.active && s.time == timeStr && s.days.contains(dayAbbr)) {
+        _lastTriggeredScheduleKey = triggerKey;
+        _addLog(
+          'SYS',
+          'SCHED',
+          'Triggering scheduled feed (${s.durationSeconds}s)',
+        );
+        unawaited(
+          startFeeding(
+            durationSeconds: s.durationSeconds,
+            trigger: 'scheduled',
+          ),
+        );
+        break;
+      }
+    }
+  }
+
   Future<void> _autoConnectSavedNodes() async {
     for (final role in FeederRole.values) {
       final node = _nodes[role]!;
@@ -308,7 +369,6 @@ class AquaBluetoothService extends ChangeNotifier {
           role: role,
           name: node.savedName,
         );
-        // Stagger RFCOMM socket openings so Android BT stack handles 2-3 links cleanly
         await Future<void>.delayed(const Duration(milliseconds: 650));
       }
     }
@@ -477,7 +537,6 @@ class AquaBluetoothService extends ChangeNotifier {
       return false;
     }
 
-    // If this MAC address is currently connected under another role, disconnect it first
     for (final other in _nodes.values) {
       if (other.role != role && other.connectedAddress == address) {
         await disconnectRole(other.role);
@@ -528,9 +587,9 @@ class AquaBluetoothService extends ChangeNotifier {
       _attachNodeListeners(role, conn);
 
       _addLog('SYS', role.shortLabel, 'Connected to ${node.connectedName}');
+      _lastSyncTime = DateTime.now();
       notifyListeners();
-
-      unawaited(_onNodeConnectedSync(role));
+      _updateFirestoreConnectionMeta();
       return true;
     } on BtcTimeoutException {
       _setError('${role.label}: Connection timed out. Check HC-05 power & range.');
@@ -656,18 +715,6 @@ class AquaBluetoothService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  // ── Initial Sync on Connect ──────────────────────────────────
-
-  Future<void> _onNodeConnectedSync(FeederRole role) async {
-    await Future<void>.delayed(const Duration(milliseconds: 350));
-    final node = _nodes[role]!;
-    if (!node.isConnected) return;
-
-    await syncTimeAndSchedulesToNode(role);
-    await sendToNode(role, BluetoothProtocol.encodeStatusRequest());
-    _updateFirestoreConnectionMeta();
-  }
-
   void _updateFirestoreConnectionMeta() {
     unawaited(
       _firestore
@@ -684,25 +731,27 @@ class AquaBluetoothService extends ChangeNotifier {
     );
   }
 
-  // ── Outgoing Multi-Node Commands ─────────────────────────────
+  // ── Outgoing Commands (Single-Char Protocol: '1', '0', '2', '3') ──
 
-  Future<bool> sendToNode(FeederRole role, String command) async {
+  /// Sends a raw character/string directly to [role] (without adding `\n`
+  /// when sending single characters like `'1'`, `'0'`, `'2'`, `'3'`).
+  Future<bool> sendRawToNode(FeederRole role, String data) async {
     final node = _nodes[role]!;
     final conn = node.connection;
     if (conn == null || !node.isConnected) {
       return false;
     }
     try {
-      await conn.output.writeLine(command, newline: '\n');
-      _addLog('TX', role.shortLabel, command);
+      await conn.output.writeString(data);
+      _addLog('TX', role.shortLabel, data);
       return true;
     } catch (e) {
-      _setError('${role.label} write failed ("$command"): $e');
+      _setError('${role.label} write failed ("$data"): $e');
       return false;
     }
   }
 
-  Future<bool> broadcastCommand(String command) async {
+  Future<bool> broadcastRaw(String data) async {
     if (!isConnected) {
       _setError('No HC-05 module connected.');
       return false;
@@ -710,53 +759,59 @@ class AquaBluetoothService extends ChangeNotifier {
     final results = await Future.wait(
       FeederRole.values
           .where((r) => _nodes[r]!.isConnected)
-          .map((r) => sendToNode(r, command)),
+          .map((r) => sendRawToNode(r, data)),
     );
     return results.any((ok) => ok);
   }
 
-  /// Coordinated Start Feeding across 1, 2, or 3 HC-05 nodes:
-  /// 1. Starts Conveyor 1 & Conveyor 2 first so belts are moving.
-  /// 2. Opens Gate Servo 400ms later.
-  /// 3. If [durationSeconds] > 0, schedules coordinated stop across all nodes.
-  Future<bool> startFeeding({int? durationSeconds}) async {
+  /// Coordinated Start Feeding using your exact Arduino commands:
+  /// 1. Sends `'1'` to all connected Arduinos to spin up Conveyor 1 & Conveyor 2.
+  /// 2. Waits 450ms, then sends `'2'` to Arduino 2 to open SG90 gate (90 deg).
+  /// 3. If [durationSeconds] > 0, auto-runs `stopFeeding()` when timer finishes.
+  Future<bool> startFeeding({
+    int? durationSeconds,
+    String trigger = 'manual',
+  }) async {
     _beltClearTimer?.cancel();
+    _beltTestTimer?.cancel();
     _coordinatedFeedTimer?.cancel();
-
-    final wireCmd = BluetoothProtocol.encodeStartFeed(
-      durationSeconds: durationSeconds,
-    );
 
     bool anySent = false;
     if (isConnected) {
-      _isCoordinatedFeeding = true;
+      _feedStartedAt = DateTime.now();
+      _coordinatedState = HardwareFeederState.beltSpinup;
       notifyListeners();
 
-      // Step 1: Start conveyor nodes first
-      final beltFutures = <Future<bool>>[];
-      if (_nodes[FeederRole.conveyor1]!.isConnected) {
-        beltFutures.add(sendToNode(FeederRole.conveyor1, wireCmd));
-      }
-      if (_nodes[FeederRole.conveyor2]!.isConnected) {
-        beltFutures.add(sendToNode(FeederRole.conveyor2, wireCmd));
-      }
-      if (beltFutures.isNotEmpty) {
-        final beltResults = await Future.wait(beltFutures);
-        anySent = beltResults.any((ok) => ok);
-        await Future<void>.delayed(const Duration(milliseconds: 400));
-      }
+      // Step 1: Send '1' to all connected Arduinos (starts Conveyor 1 + Conveyor 2)
+      final beltResults = await Future.wait(
+        FeederRole.values
+            .where((r) => _nodes[r]!.isConnected)
+            .map((r) async {
+              final ok = await sendRawToNode(r, '1');
+              if (ok) _nodes[r]!.beltsRunning = true;
+              return ok;
+            }),
+      );
+      anySent = beltResults.any((ok) => ok);
 
-      // Step 2: Open Gate Servo node
+      // Step 2: Spin up belts briefly, then send '2' to Arduino 2 to open Gate Servo (90 deg)
+      await Future<void>.delayed(const Duration(milliseconds: 450));
       if (_nodes[FeederRole.gateServo]!.isConnected) {
-        final gateOk = await sendToNode(FeederRole.gateServo, wireCmd);
+        final gateOk = await sendRawToNode(FeederRole.gateServo, '2');
+        if (gateOk) _nodes[FeederRole.gateServo]!.gateOpen = true;
         anySent = anySent || gateOk;
       }
 
-      // Step 3: App-side safety/coordination timer for multi-node timed runs
+      _coordinatedState = HardwareFeederState.dispensing;
+      notifyListeners();
+
+      // Step 3: Timed auto-stop if durationSeconds is set
       if (durationSeconds != null && durationSeconds > 0 && anySent) {
         _coordinatedFeedTimer = Timer(
           Duration(seconds: durationSeconds),
-          () => unawaited(stopFeeding(trigger: 'manual', durationSeconds: durationSeconds)),
+          () => unawaited(
+            stopFeeding(trigger: trigger, plannedDurationSeconds: durationSeconds),
+          ),
         );
       }
     }
@@ -774,44 +829,48 @@ class AquaBluetoothService extends ChangeNotifier {
     return anySent;
   }
 
-  /// Coordinated Stop Feeding:
-  /// 1. Closes Gate Servo node immediately.
-  /// 2. Keeps Conveyor 1 & 2 spinning for 1.2s to clear remaining pellets, then stops them.
+  /// Coordinated Stop Feeding using your exact Arduino commands:
+  /// 1. Sends `'3'` to Arduino 2 to close SG90 gate (0 deg) FIRST.
+  /// 2. Keeps conveyor belts spinning for 1.2s to throw remaining feed, then sends `'0'` to all Arduinos.
+  /// 3. Logs feeding event to Firebase Firestore.
   Future<bool> stopFeeding({
     String trigger = 'manual',
-    int? durationSeconds,
+    int? plannedDurationSeconds,
   }) async {
     _coordinatedFeedTimer?.cancel();
     _beltClearTimer?.cancel();
+    _beltTestTimer?.cancel();
+
+    final elapsedSec = plannedDurationSeconds ??
+        (_feedStartedAt != null
+            ? DateTime.now().difference(_feedStartedAt!).inSeconds.clamp(1, 3600)
+            : 0);
+    _feedStartedAt = null;
 
     bool anySent = false;
     if (isConnected) {
-      final stopCmd = BluetoothProtocol.encodeStopFeed();
-
-      // Step 1: Close Gate Servo first
-      if (_nodes[FeederRole.gateServo]!.isConnected) {
-        anySent = await sendToNode(FeederRole.gateServo, stopCmd);
-      }
-
-      // Step 2: Clear conveyor belts after 1.2s delay (or immediately if no gate node)
       final hasGate = _nodes[FeederRole.gateServo]!.isConnected;
-      final hasBelts = _nodes[FeederRole.conveyor1]!.isConnected ||
-          _nodes[FeederRole.conveyor2]!.isConnected;
-
-      if (hasBelts) {
-        if (hasGate) {
-          _beltClearTimer = Timer(const Duration(milliseconds: 1200), () async {
-            await _stopConveyorNodes(stopCmd);
-            _isCoordinatedFeeding = false;
-            notifyListeners();
-          });
-        } else {
-          anySent = await _stopConveyorNodes(stopCmd) || anySent;
-          _isCoordinatedFeeding = false;
-        }
-      } else {
-        _isCoordinatedFeeding = false;
+      if (hasGate) {
+        anySent = await sendRawToNode(FeederRole.gateServo, '3');
+        _nodes[FeederRole.gateServo]!.gateOpen = false;
       }
+
+      _coordinatedState = HardwareFeederState.beltClearing;
+      notifyListeners();
+
+      if (hasGate) {
+        _beltClearTimer = Timer(const Duration(milliseconds: 1200), () async {
+          await _sendStopMotorsToAll();
+          _coordinatedState = HardwareFeederState.idle;
+          notifyListeners();
+        });
+      } else {
+        anySent = await _sendStopMotorsToAll() || anySent;
+        _coordinatedState = HardwareFeederState.idle;
+        notifyListeners();
+      }
+    } else {
+      _coordinatedState = HardwareFeederState.idle;
       notifyListeners();
     }
 
@@ -824,13 +883,14 @@ class AquaBluetoothService extends ChangeNotifier {
         await _firestore.updateCommandStatus(_activeCommandId!, 'completed');
         _activeCommandId = null;
       }
-      if (durationSeconds != null && durationSeconds > 0 && anySent) {
+      if (anySent && elapsedSec > 0) {
         await _firestore.logFeedingEvent(
-          quantityGrams: durationSeconds * 5.0,
-          durationSeconds: durationSeconds,
+          quantityGrams: elapsedSec * 5.0,
+          durationSeconds: elapsedSec,
           trigger: trigger,
           success: true,
         );
+        _addLog('SYS', 'DB', 'Logged ${elapsedSec}s ($trigger) feed to Firestore');
       }
     } catch (e) {
       debugPrint('Firestore stop log note: $e');
@@ -839,96 +899,131 @@ class AquaBluetoothService extends ChangeNotifier {
     return anySent;
   }
 
-  Future<bool> _stopConveyorNodes(String stopCmd) async {
-    final futures = <Future<bool>>[];
-    if (_nodes[FeederRole.conveyor1]!.isConnected) {
-      futures.add(sendToNode(FeederRole.conveyor1, stopCmd));
-    }
-    if (_nodes[FeederRole.conveyor2]!.isConnected) {
-      futures.add(sendToNode(FeederRole.conveyor2, stopCmd));
-    }
-    if (futures.isEmpty) return false;
-    final res = await Future.wait(futures);
-    return res.any((ok) => ok);
-  }
-
-  Future<bool> emergencyStop() async {
-    _coordinatedFeedTimer?.cancel();
-    _beltClearTimer?.cancel();
-    _isCoordinatedFeeding = false;
-    notifyListeners();
-    return broadcastCommand(BluetoothProtocol.encodeEmergencyStop());
-  }
-
-  Future<bool> openGate() async {
-    if (_nodes[FeederRole.gateServo]!.isConnected) {
-      return sendToNode(FeederRole.gateServo, BluetoothProtocol.encodeGateOpen());
-    }
-    return broadcastCommand(BluetoothProtocol.encodeGateOpen());
-  }
-
-  Future<bool> closeGate() async {
-    if (_nodes[FeederRole.gateServo]!.isConnected) {
-      return sendToNode(FeederRole.gateServo, BluetoothProtocol.encodeGateClose());
-    }
-    return broadcastCommand(BluetoothProtocol.encodeGateClose());
-  }
-
-  Future<bool> runBeltTest({int durationSeconds = 3}) =>
-      broadcastCommand(BluetoothProtocol.encodeBeltTest(durationSeconds));
-
-  Future<bool> stopBelt() =>
-      broadcastCommand(BluetoothProtocol.encodeBeltOff());
-
-  Future<bool> setBeltSpeed(int speed) async {
-    final clamped = speed.clamp(60, 255);
-    _globalBeltSpeed = clamped;
-    notifyListeners();
-    return broadcastCommand(BluetoothProtocol.encodeSetSpeed(clamped));
-  }
-
-  Future<bool> syncTimeAndSchedulesToNode(FeederRole role) async {
-    if (!_nodes[role]!.isConnected) return false;
-    final timeOk = await sendToNode(
-      role,
-      BluetoothProtocol.encodeSyncTime(DateTime.now()),
-    );
-    try {
-      final schedules = await _firestore
-          .getActiveSchedules()
-          .timeout(const Duration(seconds: 4));
-      final schedCmd = BluetoothProtocol.encodeSyncSchedules(schedules);
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-      final schedOk = await sendToNode(role, schedCmd);
-      if (schedOk) {
-        _lastSyncTime = DateTime.now();
-        notifyListeners();
-      }
-      return timeOk && schedOk;
-    } catch (e) {
-      _addLog('SYS', role.shortLabel, 'Schedule sync note: $e');
-      return timeOk;
-    }
-  }
-
-  Future<bool> syncTimeAndSchedules() async {
-    if (!isConnected) return false;
+  Future<bool> _sendStopMotorsToAll() async {
     final results = await Future.wait(
       FeederRole.values
           .where((r) => _nodes[r]!.isConnected)
-          .map(syncTimeAndSchedulesToNode),
+          .map((r) async {
+            final ok = await sendRawToNode(r, '0');
+            if (ok) _nodes[r]!.beltsRunning = false;
+            return ok;
+          }),
     );
     return results.any((ok) => ok);
   }
 
-  Future<bool> sendRaw(String command, {FeederRole? targetRole}) async {
-    if (targetRole != null) {
-      return sendToNode(targetRole, command);
+  /// Immediately closes gate ('3') and stops all motors ('0') with zero delay.
+  Future<bool> emergencyStop() async {
+    _coordinatedFeedTimer?.cancel();
+    _beltClearTimer?.cancel();
+    _beltTestTimer?.cancel();
+    _coordinatedState = HardwareFeederState.idle;
+
+    bool ok = false;
+    if (_nodes[FeederRole.gateServo]!.isConnected) {
+      ok = await sendRawToNode(FeederRole.gateServo, '3');
+      _nodes[FeederRole.gateServo]!.gateOpen = false;
     }
-    return broadcastCommand(command);
+    ok = (await _sendStopMotorsToAll()) || ok;
+    notifyListeners();
+    return ok;
   }
 
-  // ── Inbound Serial Handling & Firestore Bridge ───────────────
+  Future<bool> openGate() async {
+    final target = _nodes[FeederRole.gateServo]!.isConnected
+        ? FeederRole.gateServo
+        : FeederRole.values.firstWhere(
+            (r) => _nodes[r]!.isConnected,
+            orElse: () => FeederRole.gateServo,
+          );
+    final ok = await sendRawToNode(target, '2');
+    if (ok) {
+      _nodes[target]!.gateOpen = true;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<bool> closeGate() async {
+    final target = _nodes[FeederRole.gateServo]!.isConnected
+        ? FeederRole.gateServo
+        : FeederRole.values.firstWhere(
+            (r) => _nodes[r]!.isConnected,
+            orElse: () => FeederRole.gateServo,
+          );
+    final ok = await sendRawToNode(target, '3');
+    if (ok) {
+      _nodes[target]!.gateOpen = false;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<bool> runBeltTest({int durationSeconds = 3}) async {
+    _beltTestTimer?.cancel();
+    if (!isConnected) {
+      _setError('No HC-05 module connected.');
+      return false;
+    }
+
+    final results = await Future.wait(
+      FeederRole.values
+          .where((r) => _nodes[r]!.isConnected)
+          .map((r) async {
+            final ok = await sendRawToNode(r, '1');
+            if (ok) _nodes[r]!.beltsRunning = true;
+            return ok;
+          }),
+    );
+    final ok = results.any((r) => r);
+    if (ok) {
+      _coordinatedState = HardwareFeederState.beltTest;
+      notifyListeners();
+      _beltTestTimer = Timer(Duration(seconds: durationSeconds), () async {
+        await stopBelt();
+      });
+    }
+    return ok;
+  }
+
+  Future<bool> stopBelt() async {
+    _beltTestTimer?.cancel();
+    final ok = await _sendStopMotorsToAll();
+    if (_coordinatedState == HardwareFeederState.beltTest) {
+      _coordinatedState = HardwareFeederState.idle;
+    }
+    notifyListeners();
+    return ok;
+  }
+
+  Future<bool> setBeltSpeed(int speed) async {
+    _globalBeltSpeed = speed.clamp(60, 255);
+    notifyListeners();
+    return true;
+  }
+
+  Future<bool> syncTimeAndSchedules() async {
+    try {
+      _cachedSchedules = await _firestore
+          .getActiveSchedules()
+          .timeout(const Duration(seconds: 4));
+      _lastSyncTime = DateTime.now();
+      notifyListeners();
+      return true;
+    } catch (e) {
+      _addLog('SYS', 'SCHED', 'Schedule refresh note: $e');
+      return false;
+    }
+  }
+
+  Future<bool> sendRaw(String command, {FeederRole? targetRole}) async {
+    if (targetRole != null) {
+      return sendRawToNode(targetRole, command);
+    }
+    return broadcastRaw(command);
+  }
+
+  // ── Inbound Serial Handling (for Phase 2 Sensors / Custom Messages) ──
 
   void _handleIncomingLine(FeederRole role, String line) {
     final trimmed = line.trim();
@@ -938,127 +1033,31 @@ class AquaBluetoothService extends ChangeNotifier {
     final msg = ArduinoMessage.tryParse(trimmed);
     if (msg == null) return;
 
-    final node = _nodes[role]!;
     final p = msg.payload;
-    switch (msg.event) {
-      case 'STATUS':
-      case 'READY':
-        if (p.containsKey('state')) {
-          node.hardwareState =
-              HardwareFeederState.fromWire(p['state']?.toString());
-        }
-        if (p.containsKey('gate')) node.gateOpen = p['gate'] == true;
-        if (p.containsKey('belts')) node.beltsRunning = p['belts'] == true;
-        if (p.containsKey('speed')) {
-          node.beltSpeed = (p['speed'] as num?)?.toInt() ?? node.beltSpeed;
-          _globalBeltSpeed = node.beltSpeed;
-        }
-        if (p.containsKey('rtc')) node.rtcSynced = p['rtc'] == true;
-        if (p.containsKey('scheds')) {
-          node.arduinoScheduleCount = (p['scheds'] as num?)?.toInt() ?? 0;
-        }
-        notifyListeners();
-        break;
+    if (msg.event == 'SENSOR_DATA') {
+      final temp = (p['temp'] as num?)?.toDouble() ?? 0.0;
+      final ph = (p['ph'] as num?)?.toDouble() ?? 0.0;
+      final tds = (p['tds'] as num?)?.toDouble() ?? 0.0;
+      final turb = (p['turb'] as num?)?.toDouble() ?? 0.0;
+      final weight = (p['weight'] as num?)?.toDouble() ?? 0.0;
+      final batt = (p['batt'] as num?)?.toInt() ?? 0;
+      final solar = p['solar'] == true;
 
-      case 'FEED_STARTED':
-        node.hardwareState = HardwareFeederState.beltSpinup;
-        notifyListeners();
-        break;
-
-      case 'FEED_COMPLETE':
-        node.hardwareState = HardwareFeederState.idle;
-        node.gateOpen = false;
-        node.beltsRunning = false;
-        notifyListeners();
-
-        // Log completion from primary node (gateServo if present, else conveyor1)
-        final shouldLog = role == FeederRole.gateServo ||
-            !_nodes[FeederRole.gateServo]!.isConnected;
-        if (shouldLog) {
-          final durationSec = (p['duration_sec'] as num?)?.toInt() ?? 0;
-          final trigger = p['trigger']?.toString() ?? 'manual';
-          final estimatedGrams = (p['weight_dispensed'] as num?)?.toDouble() ??
-              (durationSec > 0 ? durationSec * 5.0 : 5.0);
-
-          unawaited(_recordCompletedFeed(
-            durationSeconds: durationSec,
-            quantityGrams: estimatedGrams,
-            trigger: trigger,
-          ));
-        }
-        break;
-
-      case 'SENSOR_DATA':
-        final temp = (p['temp'] as num?)?.toDouble() ?? 0.0;
-        final ph = (p['ph'] as num?)?.toDouble() ?? 0.0;
-        final tds = (p['tds'] as num?)?.toDouble() ?? 0.0;
-        final turb = (p['turb'] as num?)?.toDouble() ?? 0.0;
-        final weight = (p['weight'] as num?)?.toDouble() ?? 0.0;
-        final batt = (p['batt'] as num?)?.toInt() ?? 0;
-        final solar = p['solar'] == true;
-
-        unawaited(
-          _firestore
-              .saveSensorReading(
-                temperature: temp,
-                ph: ph,
-                turbidity: turb,
-                tds: tds,
-                feedWeight: weight,
-                batteryPercent: batt,
-                solarCharging: solar,
-              )
-              .catchError((Object e) {
-            debugPrint('Sensor Firestore upload error: $e');
-          }),
-        );
-        break;
-
-      case 'ACK':
-        final ackCmd = p['cmd']?.toString();
-        if (ackCmd == 'SYNC_TIME') node.rtcSynced = true;
-        if (ackCmd == 'SYNC_SCHEDULES') {
-          node.arduinoScheduleCount = (p['count'] as num?)?.toInt() ?? 0;
-          _lastSyncTime = DateTime.now();
-        }
-        if (ackCmd == 'GATE_OPEN') node.gateOpen = true;
-        if (ackCmd == 'GATE_CLOSE') node.gateOpen = false;
-        if (ackCmd == 'BELT_ON' || ackCmd == 'BELT_TEST') {
-          node.beltsRunning = true;
-        }
-        if (ackCmd == 'BELT_OFF') node.beltsRunning = false;
-        if (ackCmd == 'SET_SPEED') {
-          node.beltSpeed = (p['val'] as num?)?.toInt() ?? node.beltSpeed;
-          _globalBeltSpeed = node.beltSpeed;
-        }
-        notifyListeners();
-        break;
-
-      case 'ERR':
-        _setError('${role.label}: ${p['msg'] ?? 'Arduino error'}');
-        break;
-    }
-  }
-
-  Future<void> _recordCompletedFeed({
-    required int durationSeconds,
-    required double quantityGrams,
-    required String trigger,
-  }) async {
-    try {
-      await _firestore.logFeedingEvent(
-        quantityGrams: quantityGrams,
-        durationSeconds: durationSeconds,
-        trigger: trigger,
-        success: true,
+      unawaited(
+        _firestore
+            .saveSensorReading(
+              temperature: temp,
+              ph: ph,
+              turbidity: turb,
+              tds: tds,
+              feedWeight: weight,
+              batteryPercent: batt,
+              solarCharging: solar,
+            )
+            .catchError((Object e) {
+          debugPrint('Sensor Firestore upload error: $e');
+        }),
       );
-      if (_activeCommandId != null && trigger == 'manual') {
-        await _firestore.updateCommandStatus(_activeCommandId!, 'completed');
-        _activeCommandId = null;
-      }
-      _addLog('SYS', 'DB', 'Logged ${durationSeconds}s ($trigger) feed to Firestore');
-    } catch (e) {
-      debugPrint('Failed to log completed feed to Firestore: $e');
     }
   }
 
@@ -1116,6 +1115,9 @@ class AquaBluetoothService extends ChangeNotifier {
   void dispose() {
     _coordinatedFeedTimer?.cancel();
     _beltClearTimer?.cancel();
+    _beltTestTimer?.cancel();
+    _scheduleCheckTimer?.cancel();
+    _scheduleSub?.cancel();
     _discoverySub?.cancel();
     _discoveryStateSub?.cancel();
     _adapterStateSub?.cancel();

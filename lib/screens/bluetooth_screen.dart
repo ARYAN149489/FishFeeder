@@ -14,7 +14,6 @@ class _BluetoothScreenState extends State<BluetoothScreen> {
   final AquaBluetoothService _bt = AquaBluetoothService.instance;
   final TextEditingController _rawCmdController = TextEditingController();
   BtReadinessStatus _readiness = BtReadinessStatus.ready;
-  double? _pendingSpeedSlider;
 
   @override
   void initState() {
@@ -527,9 +526,6 @@ class _BluetoothScreenState extends State<BluetoothScreen> {
   }
 
   Widget _buildHardwareControlsCard() {
-    final speedVal = _pendingSpeedSlider ?? _bt.beltSpeed.toDouble();
-    final speedPercent = ((speedVal / 255.0) * 100).round();
-
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -541,7 +537,7 @@ class _BluetoothScreenState extends State<BluetoothScreen> {
                 Icon(Icons.tune_rounded, color: AppTheme.accentCyan, size: 20),
                 SizedBox(width: 8),
                 Text(
-                  'Mechanism Test & Calibration',
+                  'Mechanism Test & Controls',
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w700,
@@ -550,38 +546,12 @@ class _BluetoothScreenState extends State<BluetoothScreen> {
                 ),
               ],
             ),
-            const SizedBox(height: 16),
-
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Conveyor Throw Power (PWM)',
-                  style: TextStyle(color: Colors.white70, fontSize: 13),
-                ),
-                Text(
-                  '$speedPercent% (PWM ${speedVal.round()})',
-                  style: const TextStyle(
-                    color: AppTheme.accentCyan,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 13,
-                  ),
-                ),
-              ],
+            const SizedBox(height: 6),
+            const Text(
+              'Arduino protocol active: Motors (1=ON, 0=OFF @ PWM 180) • Gate (2=Open 90°, 3=Close 0°)',
+              style: TextStyle(color: Colors.white54, fontSize: 11),
             ),
-            Slider(
-              value: speedVal.clamp(60, 255),
-              min: 60,
-              max: 255,
-              divisions: 39,
-              activeColor: AppTheme.accentCyan,
-              onChanged: (v) => setState(() => _pendingSpeedSlider = v),
-              onChangeEnd: (v) async {
-                setState(() => _pendingSpeedSlider = null);
-                await _bt.setBeltSpeed(v.round());
-              },
-            ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 14),
 
             const Text(
               'Hopper Gate Servo',
@@ -956,7 +926,7 @@ class _BluetoothScreenState extends State<BluetoothScreen> {
                           fontSize: 13,
                           fontFamily: 'monospace'),
                       decoration: const InputDecoration(
-                        hintText: 'Broadcast command (e.g. PING, STATUS, START_FEED:5)',
+                        hintText: 'Broadcast raw command (e.g. 1, 0, 2, 3)',
                         isDense: true,
                       ),
                       onSubmitted: (val) async {
