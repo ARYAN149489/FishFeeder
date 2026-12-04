@@ -427,7 +427,7 @@ class _SensorsScreenState extends State<SensorsScreen> {
     final minY = values.reduce((a, b) => a < b ? a : b);
     final maxY = values.reduce((a, b) => a > b ? a : b);
     final range = maxY - minY;
-    final paddedMin = (minY - range * 0.1).clamp(0, double.infinity);
+    final paddedMin = (minY - range * 0.1).clamp(0.0, double.infinity);
     final paddedMax = maxY + range * 0.1;
 
     // Sensor-specific configs
