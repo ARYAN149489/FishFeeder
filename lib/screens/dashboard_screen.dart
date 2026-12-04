@@ -131,6 +131,81 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  Future<void> _requestSensorData() async {
+    // Check if any node is connected
+    final hasConnection = _bt.isAnyNodeConnected;
+    
+    if (!hasConnection) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Row(
+              children: [
+                Icon(Icons.bluetooth_disabled, color: Colors.white, size: 20),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text('No Arduino connected. Connect HC-05 first from Hardware tab.'),
+                ),
+              ],
+            ),
+            backgroundColor: AppTheme.warningAmber,
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    setState(() => _isProcessingData = true);
+    
+    try {
+      // Send 'S' command to Arduino to request sensor data
+      // Arduino will respond with JSON: {"evt":"SENSOR_DATA","temp":X,"ph":X,"tds":X,"turb":X}
+      await _bt.sendRawCommand('S');
+      
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Row(
+              children: [
+                Icon(Icons.sensors, color: Colors.white, size: 20),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text('Sensor data requested! Check readings in a moment...'),
+                ),
+              ],
+            ),
+            backgroundColor: AppTheme.successGreen,
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      }
+      
+      // Wait a bit for Arduino to respond before resetting UI
+      await Future.delayed(const Duration(milliseconds: 1500));
+      
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to request sensor data: $e'),
+            backgroundColor: AppTheme.errorRed,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isProcessingData = false);
+    }
+  }
+
   Future<void> _clearAllData() async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -484,6 +559,52 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
         ),
         const Spacer(),
+        // "Read Sensors Now" button to request immediate sensor data
+        GestureDetector(
+          onTap: _isProcessingData ? null : _requestSensorData,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: _isProcessingData
+                  ? Colors.white.withValues(alpha: 0.05)
+                  : AppTheme.successGreen.withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _isProcessingData
+                    ? Colors.white.withValues(alpha: 0.1)
+                    : AppTheme.successGreen.withValues(alpha: 0.4),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _isProcessingData
+                    ? const SizedBox(
+                        width: 10,
+                        height: 10,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white54,
+                        ),
+                      )
+                    : const Icon(Icons.sensors,
+                        size: 12, color: AppTheme.successGreen),
+                const SizedBox(width: 4),
+                Text(
+                  _isProcessingData ? 'Reading...' : 'Read Now',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: _isProcessingData
+                        ? Colors.white54
+                        : AppTheme.successGreen,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
         // "View History" button navigates to dedicated sensor screen
         GestureDetector(
           onTap: () => Navigator.push(
@@ -491,8 +612,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             MaterialPageRoute(builder: (_) => const SensorsScreen()),
           ),
           child: Container(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
               color: AppTheme.accentCyan.withValues(alpha: 0.1),
               borderRadius: BorderRadius.circular(10),

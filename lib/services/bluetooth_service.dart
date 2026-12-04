@@ -764,6 +764,9 @@ class AquaBluetoothService extends ChangeNotifier {
     return results.any((ok) => ok);
   }
 
+  /// Sends a raw command to all connected Arduino nodes (alias for broadcastRaw)
+  Future<bool> sendRawCommand(String command) => broadcastRaw(command);
+
   /// Coordinated Start Feeding using your exact Arduino commands:
   /// 1. Sends `'1'` to all connected Arduinos to spin up Conveyor 1 & Conveyor 2.
   /// 2. Waits 450ms, then sends `'2'` to Arduino 2 to open SG90 gate (90 deg).
