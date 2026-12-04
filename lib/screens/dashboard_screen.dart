@@ -133,7 +133,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Future<void> _requestSensorData() async {
     // Check if any node is connected
-    final hasConnection = _bt.isAnyNodeConnected;
+    final hasConnection = _bt.isConnected;
     
     if (!hasConnection) {
       if (mounted) {
